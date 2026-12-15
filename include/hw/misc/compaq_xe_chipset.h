@@ -21,6 +21,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 #define COMPAQ_XE_POST_BASE     0x84    /* POST checkpoint ports */
 #define COMPAQ_XE_POST_SIZE     2
 
+/* 0xC6F bit 5: on-board QVision BIOS (system ROM E000:0000-7FFF) at C0000 */
+#define COMPAQ_XE_REG_VIDEO_CTL     0xC6F
+#define COMPAQ_XE_VIDEO_ROM_MAP     0x20
+#define COMPAQ_XE_VIDEO_ROM_BASE    0xC0000
+#define COMPAQ_XE_VIDEO_ROM_SIZE    0x8000
+
 struct CompaqXeChipsetState {
     ISADevice parent_obj;
 
@@ -29,6 +35,8 @@ struct CompaqXeChipsetState {
     MemoryRegion board_io;
     MemoryRegion window_io;
     MemoryRegion post_io;
+    MemoryRegion video_rom;
+    MemoryRegion *bios;
 
     uint8_t bank;
     uint8_t paged[COMPAQ_XE_PAGED_REGS];

@@ -370,7 +370,7 @@ static void kbd_write_command(void *opaque, hwaddr addr,
         kbd_safe_update_irq(s);
         break;
     case KBD_CCMD_READ_INPORT:
-        kbd_queue(s, 0x80, 0);
+        kbd_queue(s, s->inport, 0);
         break;
     case KBD_CCMD_READ_OUTPORT:
         kbd_queue(s, s->outport, 0);
@@ -937,6 +937,7 @@ static const Property i8042_properties[] = {
     DEFINE_PROP_BOOL("kbd-throttle", ISAKBDState, kbd_throttle, false),
     DEFINE_PROP_UINT8("kbd-irq", ISAKBDState, kbd_irq, 1),
     DEFINE_PROP_UINT8("mouse-irq", ISAKBDState, mouse_irq, 12),
+    DEFINE_PROP_UINT8("inport", ISAKBDState, kbd.inport, 0x80),
 };
 
 static void i8042_class_initfn(ObjectClass *klass, const void *data)

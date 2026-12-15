@@ -21,6 +21,7 @@ typedef struct KBDState {
     uint8_t status;
     uint8_t mode;
     uint8_t outport;
+    uint8_t inport;
     uint32_t migration_flags;
     uint32_t obsrc;
     bool outport_present;

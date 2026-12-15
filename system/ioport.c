@@ -30,6 +30,7 @@
 #include "system/memory.h"
 #include "system/address-spaces.h"
 #include "hw/core/qdev.h"
+#include "qemu/log.h"
 #include "trace.h"
 
 struct MemoryRegionPortioList {
@@ -45,12 +46,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(MemoryRegionPortioList, MEMORY_REGION_PORTIO_LIST)
 
 static uint64_t unassigned_io_read(void *opaque, hwaddr addr, unsigned size)
 {
+    qemu_log_mask(LOG_UNIMP, "unassigned io read  0x%04" HWADDR_PRIx
+                  " size %u\n", addr, size);
     return -1ULL;
 }
 
 static void unassigned_io_write(void *opaque, hwaddr addr, uint64_t val,
                                 unsigned size)
 {
+    qemu_log_mask(LOG_UNIMP, "unassigned io write 0x%04" HWADDR_PRIx
+                  " size %u val 0x%" PRIx64 "\n", addr, size, val);
 }
 
 const MemoryRegionOps unassigned_io_ops = {

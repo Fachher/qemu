@@ -1,5 +1,9 @@
 # See docs/devel/tracing.rst for syntax documentation.
 
+# compaq_qvision.c
+compaq_qvision_gr_read(uint8_t index, uint8_t val) "GR%02x -> 0x%02x"
+compaq_qvision_gr_write(uint8_t index, uint64_t val) "GR%02x <- 0x%02" PRIx64
+
 # jazz_led.c
 jazz_led_read(uint64_t addr, uint8_t val) "read addr=0x%"PRIx64": 0x%x"
 jazz_led_write(uint64_t addr, uint8_t new) "write addr=0x%"PRIx64": 0x%x"

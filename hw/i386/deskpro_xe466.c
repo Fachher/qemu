@@ -12,6 +12,7 @@
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "hw/char/parallel-isa.h"
+#include "hw/display/compaq_qvision.h"
 #include "hw/dma/i8257.h"
 #include "hw/i386/pc.h"
 #include "hw/ide/isa.h"
@@ -22,6 +23,13 @@
 
 #define DESKPRO_XE466_DEFAULT_RAM   (32 * MiB)  /* 4x 8 MB parity SIMMs */
 #define DESKPRO_XE466_MAX_RAM       (64 * MiB)
+
+static GlobalProperty deskpro_xe466_props[] = {
+    /* DRAM refresh bit of port 0x61 is polled with timeouts */
+    { "isa-pcspk", "timed-refresh", "on" },
+    /* KBC input port P1: bit 4 = on-board video enabled (to be verified) */
+    { "i8042", "inport", "0x90" },
+};
 
 static const int ide_iobase[MAX_IDE_BUS] = { 0x1f0, 0x170 };
 static const int ide_iobase2[MAX_IDE_BUS] = { 0x3f6, 0x376 };
@@ -34,6 +42,7 @@ static void deskpro_xe466_init(MachineState *machine)
     X86MachineState *x86ms = X86_MACHINE(machine);
     MemoryRegion *system_memory = get_system_memory();
     ISABus *isa_bus;
+    ISADevice *chipset;
     GSIState *gsi_state;
     DriveInfo *hd[MAX_IDE_BUS * MAX_IDE_DEVS];
     uint32_t irq;
@@ -52,6 +61,8 @@ static void deskpro_xe466_init(MachineState *machine)
 
     x86_cpus_init(x86ms, pcmc->default_cpu_version);
     pc_memory_init(pcms, system_memory, system_memory, 0);
+    /* system ROM is a real ROM; shadow RAM is controlled by the chipset */
+    memory_region_set_readonly(&x86ms->bios, true);
 
     gsi_state = pc_gsi_create(&x86ms->gsi, false);
     isa_bus = isa_bus_new(NULL, system_memory, get_system_io(), &error_abort);
@@ -68,13 +79,13 @@ static void deskpro_xe466_init(MachineState *machine)
     pc_i8259_create(isa_bus, gsi_state->i8259_irq);
     x86_register_ferr_irq(x86ms->gsi[13]);
 
-    isa_create_simple(isa_bus, TYPE_COMPAQ_XE_CHIPSET);
-
-    pc_vga_init(isa_bus, NULL);
-
-    /* the system ROM polls the DRAM refresh bit of port 0x61 with timeouts */
-    object_property_set_bool(OBJECT(pcms->pcspk), "timed-refresh", true,
+    chipset = isa_new(TYPE_COMPAQ_XE_CHIPSET);
+    object_property_set_link(OBJECT(chipset), "bios", OBJECT(&x86ms->bios),
                              &error_fatal);
+    isa_realize_and_unref(chipset, isa_bus, &error_fatal);
+
+    isa_create_simple(isa_bus, TYPE_COMPAQ_QVISION);
+
     pc_basic_device_init(pcms, isa_bus, x86ms->gsi, x86ms->rtc,
                          !MACHINE_CLASS(pcmc)->no_floppy, 0x4);
 
@@ -109,6 +120,8 @@ static void deskpro_xe466_machine_options(MachineClass *m)
     pcmc->gigabyte_align = false;
     pcmc->smbios_legacy_mode = true;
     pcmc->has_reserved_memory = false;
+    compat_props_add(m->compat_props, deskpro_xe466_props,
+                     G_N_ELEMENTS(deskpro_xe466_props));
 }
 
 DEFINE_PC_MACHINE(deskpro_xe466, "deskpro-xe466", deskpro_xe466_init,

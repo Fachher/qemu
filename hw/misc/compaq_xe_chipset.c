@@ -12,6 +12,8 @@
 
 #include "qemu/osdep.h"
 #include "hw/misc/compaq_xe_chipset.h"
+#include "qapi/error.h"
+#include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "trace.h"
 
@@ -56,6 +58,13 @@ static void paged_bank_write(void *opaque, hwaddr offset, uint64_t value,
     s->bank = value;
 }
 
+static void update_video_rom(CompaqXeChipsetState *s)
+{
+    uint8_t ctl = s->board[COMPAQ_XE_REG_VIDEO_CTL - COMPAQ_XE_BOARD_BASE];
+
+    memory_region_set_enabled(&s->video_rom, ctl & COMPAQ_XE_VIDEO_ROM_MAP);
+}
+
 /* System board registers 0xC40-0xC7F and EISA slot 0 space 0xC80-0xCFF */
 
 static uint64_t board_read(void *opaque, hwaddr offset, unsigned size)
@@ -74,6 +83,10 @@ static void board_write(void *opaque, hwaddr offset, uint64_t value,
 
     trace_compaq_xe_board_write(COMPAQ_XE_BOARD_BASE + offset, value);
     s->board[offset] = value;
+
+    if (COMPAQ_XE_BOARD_BASE + offset == COMPAQ_XE_REG_VIDEO_CTL) {
+        update_video_rom(s);
+    }
 }
 
 /* Memory/DMA window control 0x878-0x87B */
@@ -137,6 +150,7 @@ static void compaq_xe_chipset_reset(DeviceState *dev)
     memset(s->board, 0, sizeof(s->board));
     memset(s->window, 0, sizeof(s->window));
     memset(s->post, 0, sizeof(s->post));
+    update_video_rom(s);
 }
 
 static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
@@ -162,8 +176,25 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
     isa_register_ioport(isa, &s->window_io, COMPAQ_XE_WINDOW_BASE);
     isa_register_ioport(isa, &s->post_io, COMPAQ_XE_POST_BASE);
 
+    if (!s->bios) {
+        error_setg(errp, "compaq-xe-chipset: 'bios' link not set");
+        return;
+    }
+    memory_region_init_alias(&s->video_rom, obj, "compaq-xe-video-rom",
+                             s->bios, 0, COMPAQ_XE_VIDEO_ROM_SIZE);
+    memory_region_set_enabled(&s->video_rom, false);
+    memory_region_add_subregion_overlap(isa_address_space(isa),
+                                        COMPAQ_XE_VIDEO_ROM_BASE,
+                                        &s->video_rom, 2);
+
     /* paged registers are battery-backed; keep contents across resets */
     memset(s->paged, 0, sizeof(s->paged));
+}
+
+static int compaq_xe_chipset_post_load(void *opaque, int version_id)
+{
+    update_video_rom(opaque);
+    return 0;
 }
 
 static const VMStateDescription vmstate_compaq_xe_chipset = {
@@ -180,7 +211,13 @@ static const VMStateDescription vmstate_compaq_xe_chipset = {
                             COMPAQ_XE_WINDOW_SIZE),
         VMSTATE_UINT8_ARRAY(post, CompaqXeChipsetState, COMPAQ_XE_POST_SIZE),
         VMSTATE_END_OF_LIST()
-    }
+    },
+    .post_load = compaq_xe_chipset_post_load,
+};
+
+static const Property compaq_xe_chipset_properties[] = {
+    DEFINE_PROP_LINK("bios", CompaqXeChipsetState, bios, TYPE_MEMORY_REGION,
+                     MemoryRegion *),
 };
 
 static void compaq_xe_chipset_class_init(ObjectClass *klass, const void *data)
@@ -190,6 +227,7 @@ static void compaq_xe_chipset_class_init(ObjectClass *klass, const void *data)
     dc->realize = compaq_xe_chipset_realize;
     device_class_set_legacy_reset(dc, compaq_xe_chipset_reset);
     dc->vmsd = &vmstate_compaq_xe_chipset;
+    device_class_set_props(dc, compaq_xe_chipset_properties);
     dc->desc = "Compaq Deskpro XE system board chipset";
     dc->user_creatable = false;
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);

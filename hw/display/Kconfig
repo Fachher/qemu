@@ -48,6 +48,11 @@ config VGA_PCI
     select VGA
     select EDID
 
+config COMPAQ_QVISION
+    bool
+    depends on ISA_BUS
+    select VGA
+
 config VGA_ISA
     bool
     depends on ISA_BUS
