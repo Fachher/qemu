@@ -89,6 +89,101 @@ static void board_write(void *opaque, hwaddr offset, uint64_t value,
     }
 }
 
+/* Shadow RAM for E0000-FFFFF, controlled by the relocation register */
+
+static void update_shadow(CompaqXeChipsetState *s)
+{
+    uint8_t reloc = s->window[COMPAQ_XE_REG_RELOC - COMPAQ_XE_WINDOW_BASE];
+    bool read_rom = reloc & COMPAQ_XE_RELOC_READ_ROM;
+    int i;
+
+    memory_region_transaction_begin();
+    for (i = 0; i < COMPAQ_XE_SHADOW_SEGS; i++) {
+        CompaqXeShadowSeg *seg = &s->shadow[i];
+        bool writable = (reloc & COMPAQ_XE_RELOC_WRITE) ||
+                        (i == 0 && !(reloc & COMPAQ_XE_RELOC_E000_WP));
+
+        if (read_rom && writable && !seg->copy.enabled) {
+            /* the BIOS image is loaded at reset, so refresh the ROM view */
+            memcpy(memory_region_get_ram_ptr(&seg->copy),
+                   (uint8_t *)memory_region_get_ram_ptr(s->bios) +
+                   seg->rom_offset, COMPAQ_XE_SHADOW_SEG_SIZE);
+        }
+        /*
+         * Interim: on real hardware the ROM copies itself to 0x20000-0x3FFFF
+         * and the memory controller (0xC60/0xC62 address translation, not
+         * modelled yet) remaps that RAM to FE0000, which 0x878 relocates to
+         * E0000-FFFFF. Until the translation table is emulated, fill the
+         * shadow with the ROM image the first time it is mapped.
+         */
+        if (!read_rom && !seg->ram.enabled && !s->shadow_filled[i]) {
+            memcpy(memory_region_get_ram_ptr(&seg->ram),
+                   (uint8_t *)memory_region_get_ram_ptr(s->bios) +
+                   seg->rom_offset, COMPAQ_XE_SHADOW_SEG_SIZE);
+            s->shadow_filled[i] = true;
+        }
+        memory_region_set_readonly(&seg->ram, !writable);
+        memory_region_set_enabled(&seg->ram, !read_rom);
+        memory_region_set_enabled(&seg->copy, read_rom && writable);
+    }
+    memory_region_transaction_commit();
+}
+
+static uint64_t shadow_copy_read(void *opaque, hwaddr offset, unsigned size)
+{
+    CompaqXeShadowSeg *seg = opaque;
+    uint8_t *rom = memory_region_get_ram_ptr(&seg->copy);
+
+    return ldn_le_p(rom + offset, size);
+}
+
+static void shadow_copy_write(void *opaque, hwaddr offset, uint64_t value,
+                              unsigned size)
+{
+    CompaqXeShadowSeg *seg = opaque;
+    uint8_t *ram = memory_region_get_ram_ptr(&seg->ram);
+
+    stn_le_p(ram + offset, size, value);
+}
+
+static const MemoryRegionOps shadow_copy_ops = {
+    .read = shadow_copy_read,
+    .write = shadow_copy_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static bool shadow_init(CompaqXeChipsetState *s, MemoryRegion *sysmem,
+                        Error **errp)
+{
+    uint64_t bios_size = memory_region_size(s->bios);
+    int i;
+
+    for (i = 0; i < COMPAQ_XE_SHADOW_SEGS; i++) {
+        CompaqXeShadowSeg *seg = &s->shadow[i];
+        seg->base = COMPAQ_XE_SHADOW_BASE + i * COMPAQ_XE_SHADOW_SEG_SIZE;
+        seg->rom_offset = bios_size - 2 * COMPAQ_XE_SHADOW_SEG_SIZE +
+                     i * COMPAQ_XE_SHADOW_SEG_SIZE;
+
+        if (!memory_region_init_ram(&seg->ram, OBJECT(s),
+                                    i ? "compaq-xe-shadow-f000"
+                                      : "compaq-xe-shadow-e000",
+                                    COMPAQ_XE_SHADOW_SEG_SIZE, errp)) {
+            return false;
+        }
+        if (!memory_region_init_rom_device(&seg->copy, OBJECT(s),
+                                           &shadow_copy_ops, seg,
+                                           i ? "compaq-xe-romcopy-f000"
+                                             : "compaq-xe-romcopy-e000",
+                                           COMPAQ_XE_SHADOW_SEG_SIZE, errp)) {
+            return false;
+        }
+        memory_region_add_subregion_overlap(sysmem, seg->base, &seg->ram, 3);
+        memory_region_add_subregion_overlap(sysmem, seg->base, &seg->copy, 3);
+    }
+    return true;
+}
+
 /* Memory/DMA window control 0x878-0x87B */
 
 static uint64_t window_read(void *opaque, hwaddr offset, unsigned size)
@@ -107,6 +202,10 @@ static void window_write(void *opaque, hwaddr offset, uint64_t value,
 
     trace_compaq_xe_board_write(COMPAQ_XE_WINDOW_BASE + offset, value);
     s->window[offset] = value;
+
+    if (COMPAQ_XE_WINDOW_BASE + offset == COMPAQ_XE_REG_RELOC) {
+        update_shadow(s);
+    }
 }
 
 /* POST checkpoint ports 0x84/0x85 */
@@ -149,8 +248,12 @@ static void compaq_xe_chipset_reset(DeviceState *dev)
     s->bank = 0;
     memset(s->board, 0, sizeof(s->board));
     memset(s->window, 0, sizeof(s->window));
+    s->window[COMPAQ_XE_REG_RELOC - COMPAQ_XE_WINDOW_BASE] =
+        COMPAQ_XE_RELOC_READ_ROM | COMPAQ_XE_RELOC_E000_WP;
     memset(s->post, 0, sizeof(s->post));
+    memset(s->shadow_filled, 0, sizeof(s->shadow_filled));
     update_video_rom(s);
+    update_shadow(s);
 }
 
 static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
@@ -187,6 +290,11 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
                                         COMPAQ_XE_VIDEO_ROM_BASE,
                                         &s->video_rom, 2);
 
+    if (!shadow_init(s, isa_address_space(isa), errp)) {
+        return;
+    }
+    update_shadow(s);
+
     /* paged registers are battery-backed; keep contents across resets */
     memset(s->paged, 0, sizeof(s->paged));
 }
@@ -194,6 +302,7 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
 static int compaq_xe_chipset_post_load(void *opaque, int version_id)
 {
     update_video_rom(opaque);
+    update_shadow(opaque);
     return 0;
 }
 

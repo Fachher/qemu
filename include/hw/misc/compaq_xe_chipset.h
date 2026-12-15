@@ -27,6 +27,25 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 #define COMPAQ_XE_VIDEO_ROM_BASE    0xC0000
 #define COMPAQ_XE_VIDEO_ROM_SIZE    0x8000
 
+/*
+ * 0x878: RAM relocation register (memory-mapped at 80C00000h on the
+ * Deskpro 386; the INT 15h/87h block move redirects it to this port)
+ */
+#define COMPAQ_XE_REG_RELOC         0x878
+#define COMPAQ_XE_RELOC_READ_ROM    0x01    /* 1: E0000-FFFFF reads ROM */
+#define COMPAQ_XE_RELOC_WRITE       0x02    /* 1: shadow RAM writable */
+#define COMPAQ_XE_RELOC_E000_WP     0x08    /* 0: E0000-EFFFF writable */
+#define COMPAQ_XE_SHADOW_BASE       0xE0000
+#define COMPAQ_XE_SHADOW_SEG_SIZE   0x10000
+#define COMPAQ_XE_SHADOW_SEGS       2       /* E000, F000 */
+
+typedef struct CompaqXeShadowSeg {
+    MemoryRegion ram;       /* shadow RAM, read and (optionally) written */
+    MemoryRegion copy;      /* reads ROM, writes go to shadow RAM */
+    hwaddr base;
+    uint64_t rom_offset;    /* offset of this segment in the BIOS image */
+} CompaqXeShadowSeg;
+
 struct CompaqXeChipsetState {
     ISADevice parent_obj;
 
@@ -37,6 +56,8 @@ struct CompaqXeChipsetState {
     MemoryRegion post_io;
     MemoryRegion video_rom;
     MemoryRegion *bios;
+    CompaqXeShadowSeg shadow[COMPAQ_XE_SHADOW_SEGS];
+    bool shadow_filled[COMPAQ_XE_SHADOW_SEGS];
 
     uint8_t bank;
     uint8_t paged[COMPAQ_XE_PAGED_REGS];
