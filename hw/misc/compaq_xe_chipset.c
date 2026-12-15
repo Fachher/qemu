@@ -65,6 +65,66 @@ static void update_video_rom(CompaqXeChipsetState *s)
     memory_region_set_enabled(&s->video_rom, ctl & COMPAQ_XE_VIDEO_ROM_MAP);
 }
 
+/* Memory controller address translation programming */
+
+static uint16_t memctl_latch(CompaqXeChipsetState *s)
+{
+    unsigned data = COMPAQ_XE_REG_MEMCTL_DATA - COMPAQ_XE_BOARD_BASE;
+
+    return s->board[data] | (s->board[data + 1] << 8);
+}
+
+static void update_memctl(CompaqXeChipsetState *s)
+{
+    uint8_t ctl = s->board[COMPAQ_XE_REG_MEMCTL_CTL - COMPAQ_XE_BOARD_BASE];
+    bool program = ctl & COMPAQ_XE_MEMCTL_PROGRAM;
+
+    memory_region_transaction_begin();
+    memory_region_set_enabled(&s->memctl_latch_low, program);
+    memory_region_set_enabled(&s->memctl_latch_high, program);
+    memory_region_transaction_commit();
+}
+
+static void memctl_program(CompaqXeChipsetState *s, hwaddr addr)
+{
+    unsigned block = addr >> COMPAQ_XE_MEMCTL_BLOCK_BITS;
+    uint16_t entry = memctl_latch(s);
+
+    trace_compaq_xe_memctl_program(addr, block, entry);
+    s->memctl_map[block] = entry;
+}
+
+static uint64_t memctl_latch_read(void *opaque, hwaddr offset, unsigned size)
+{
+    return ~0ULL;
+}
+
+static void memctl_latch_low_write(void *opaque, hwaddr offset,
+                                   uint64_t value, unsigned size)
+{
+    memctl_program(opaque, offset);
+}
+
+static void memctl_latch_high_write(void *opaque, hwaddr offset,
+                                    uint64_t value, unsigned size)
+{
+    memctl_program(opaque, 0x100000 + offset);
+}
+
+static const MemoryRegionOps memctl_latch_low_ops = {
+    .read = memctl_latch_read,
+    .write = memctl_latch_low_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static const MemoryRegionOps memctl_latch_high_ops = {
+    .read = memctl_latch_read,
+    .write = memctl_latch_high_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
 /* System board registers 0xC40-0xC7F and EISA slot 0 space 0xC80-0xCFF */
 
 static uint64_t board_read(void *opaque, hwaddr offset, unsigned size)
@@ -84,8 +144,13 @@ static void board_write(void *opaque, hwaddr offset, uint64_t value,
     trace_compaq_xe_board_write(COMPAQ_XE_BOARD_BASE + offset, value);
     s->board[offset] = value;
 
-    if (COMPAQ_XE_BOARD_BASE + offset == COMPAQ_XE_REG_VIDEO_CTL) {
+    switch (COMPAQ_XE_BOARD_BASE + offset) {
+    case COMPAQ_XE_REG_VIDEO_CTL:
         update_video_rom(s);
+        break;
+    case COMPAQ_XE_REG_MEMCTL_CTL:
+        update_memctl(s);
+        break;
     }
 }
 
@@ -254,6 +319,7 @@ static void compaq_xe_chipset_reset(DeviceState *dev)
     memset(s->shadow_filled, 0, sizeof(s->shadow_filled));
     update_video_rom(s);
     update_shadow(s);
+    update_memctl(s);
 }
 
 static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
@@ -290,6 +356,17 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
                                         COMPAQ_XE_VIDEO_ROM_BASE,
                                         &s->video_rom, 2);
 
+    /* F0000-FFFFF stays mapped: the programming code runs from there */
+    memory_region_init_io(&s->memctl_latch_low, obj, &memctl_latch_low_ops,
+                          s, "compaq-xe-memctl-latch-low", 0xF0000);
+    memory_region_init_io(&s->memctl_latch_high, obj, &memctl_latch_high_ops,
+                          s, "compaq-xe-memctl-latch-high",
+                          COMPAQ_XE_MEMCTL_LIMIT - 0x100000);
+    memory_region_add_subregion_overlap(isa_address_space(isa), 0,
+                                        &s->memctl_latch_low, 10);
+    memory_region_add_subregion_overlap(isa_address_space(isa), 0x100000,
+                                        &s->memctl_latch_high, 10);
+
     if (!shadow_init(s, isa_address_space(isa), errp)) {
         return;
     }
@@ -319,6 +396,8 @@ static const VMStateDescription vmstate_compaq_xe_chipset = {
         VMSTATE_UINT8_ARRAY(window, CompaqXeChipsetState,
                             COMPAQ_XE_WINDOW_SIZE),
         VMSTATE_UINT8_ARRAY(post, CompaqXeChipsetState, COMPAQ_XE_POST_SIZE),
+        VMSTATE_UINT16_ARRAY(memctl_map, CompaqXeChipsetState,
+                             COMPAQ_XE_MEMCTL_ENTRIES),
         VMSTATE_END_OF_LIST()
     },
     .post_load = compaq_xe_chipset_post_load,

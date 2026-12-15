@@ -39,6 +39,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 #define COMPAQ_XE_SHADOW_SEG_SIZE   0x10000
 #define COMPAQ_XE_SHADOW_SEGS       2       /* E000, F000 */
 
+/*
+ * Memory controller address translation: with 0xC62 bit 1 set, a memory
+ * write latches the entry in 0xC60/0xC61 for the 128 KB block written to.
+ */
+#define COMPAQ_XE_REG_MEMCTL_DATA   0xC60
+#define COMPAQ_XE_REG_MEMCTL_CTL    0xC62
+#define COMPAQ_XE_MEMCTL_PROGRAM    0x02
+#define COMPAQ_XE_MEMCTL_BLOCK_BITS 17
+#define COMPAQ_XE_MEMCTL_LIMIT      0x10000000
+#define COMPAQ_XE_MEMCTL_ENTRIES    (COMPAQ_XE_MEMCTL_LIMIT >> \
+                                     COMPAQ_XE_MEMCTL_BLOCK_BITS)
+
 typedef struct CompaqXeShadowSeg {
     MemoryRegion ram;       /* shadow RAM, read and (optionally) written */
     MemoryRegion copy;      /* reads ROM, writes go to shadow RAM */
@@ -58,6 +70,9 @@ struct CompaqXeChipsetState {
     MemoryRegion *bios;
     CompaqXeShadowSeg shadow[COMPAQ_XE_SHADOW_SEGS];
     bool shadow_filled[COMPAQ_XE_SHADOW_SEGS];
+    MemoryRegion memctl_latch_low;      /* 0x00000-0xEFFFF */
+    MemoryRegion memctl_latch_high;     /* 1 MB - 256 MB */
+    uint16_t memctl_map[COMPAQ_XE_MEMCTL_ENTRIES];
 
     uint8_t bank;
     uint8_t paged[COMPAQ_XE_PAGED_REGS];
