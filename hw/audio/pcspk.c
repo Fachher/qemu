@@ -41,6 +41,9 @@
 #define PCSPK_MAX_FREQ (PCSPK_SAMPLE_RATE >> 1)
 #define PCSPK_MIN_COUNT DIV_ROUND_UP(PIT_FREQ, PCSPK_MAX_FREQ)
 
+/* DRAM refresh request toggles every 15.085 us (PIT channel 1 rate) */
+#define PCSPK_REFRESH_PERIOD_NS 15085
+
 OBJECT_DECLARE_SIMPLE_TYPE(PCSpkState, PC_SPEAKER)
 
 struct PCSpkState {
@@ -57,6 +60,7 @@ struct PCSpkState {
     unsigned int play_pos;
     uint8_t data_on;
     uint8_t dummy_refresh_clock;
+    bool timed_refresh;
 };
 
 static const char *s_spk = "pcspk";
@@ -140,7 +144,12 @@ static uint64_t pcspk_io_read(void *opaque, hwaddr addr,
 
     pit_get_channel_info(s->pit, 2, &ch);
 
-    s->dummy_refresh_clock ^= (1 << 4);
+    if (s->timed_refresh) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        s->dummy_refresh_clock = ((now / PCSPK_REFRESH_PERIOD_NS) & 1) << 4;
+    } else {
+        s->dummy_refresh_clock ^= (1 << 4);
+    }
 
     val = ch.gate | (s->data_on << 1) | s->dummy_refresh_clock |
        (ch.out << 5);
@@ -215,6 +224,7 @@ static const VMStateDescription vmstate_spk = {
 static const Property pcspk_properties[] = {
     DEFINE_AUDIO_PROPERTIES(PCSpkState, audio_be),
     DEFINE_PROP_UINT32("iobase", PCSpkState, iobase,  0x61),
+    DEFINE_PROP_BOOL("timed-refresh", PCSpkState, timed_refresh, false),
     DEFINE_PROP_LINK("pit", PCSpkState, pit, TYPE_PIT_COMMON, PITCommonState *),
 };
 

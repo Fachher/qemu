@@ -11,6 +11,10 @@ config ARMSSE_MHU
 config ARMSSE_CPU_PWRCTRL
     bool
 
+config COMPAQ_XE_CHIPSET
+    bool
+    depends on ISA_BUS
+
 config ISA_DEBUG
     bool
     depends on ISA_BUS

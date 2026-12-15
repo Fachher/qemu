@@ -98,6 +98,16 @@ config ISAPC
     select PC
     select IDE_ISA
 
+config DESKPRO_XE466
+    bool
+    default y
+    depends on I386
+    imply VGA_ISA
+    select ISA_BUS
+    select PC
+    select IDE_ISA
+    select COMPAQ_XE_CHIPSET
+
 config Q35
     bool
     default y

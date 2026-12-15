@@ -1,5 +1,12 @@
 # See docs/devel/tracing.rst for syntax documentation.
 
+# compaq_xe_chipset.c
+compaq_xe_paged_read(unsigned reg, uint8_t val) "reg 0x%03x -> 0x%02x"
+compaq_xe_paged_write(unsigned reg, uint64_t val) "reg 0x%03x <- 0x%02" PRIx64
+compaq_xe_board_read(unsigned port, uint8_t val) "port 0x%04x -> 0x%02x"
+compaq_xe_board_write(unsigned port, uint64_t val) "port 0x%04x <- 0x%02" PRIx64
+compaq_xe_post_code(unsigned port, uint64_t val) "port 0x%02x POST 0x%02" PRIx64
+
 # allwinner-cpucfg.c
 allwinner_cpucfg_cpu_reset(uint8_t cpu_id, uint32_t reset_addr) "id %u, reset_addr 0x%" PRIx32
 allwinner_cpucfg_read(uint64_t offset, uint64_t data, unsigned size) "offset 0x%" PRIx64 " data 0x%" PRIx64 " size %" PRIu32

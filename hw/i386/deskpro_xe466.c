@@ -1,0 +1,115 @@
+/*
+ * Compaq Deskpro XE 466 (486DX2/66, ISA/EISA, Compaq proprietary chipset)
+ *
+ * Runs the original Compaq system ROM (10/31/94) via -bios.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+
+#include "qemu/units.h"
+#include "qemu/error-report.h"
+#include "qapi/error.h"
+#include "hw/char/parallel-isa.h"
+#include "hw/dma/i8257.h"
+#include "hw/i386/pc.h"
+#include "hw/ide/isa.h"
+#include "hw/ide/ide-bus.h"
+#include "hw/misc/compaq_xe_chipset.h"
+#include "hw/rtc/mc146818rtc.h"
+#include "target/i386/cpu.h"
+
+#define DESKPRO_XE466_DEFAULT_RAM   (32 * MiB)  /* 4x 8 MB parity SIMMs */
+#define DESKPRO_XE466_MAX_RAM       (64 * MiB)
+
+static const int ide_iobase[MAX_IDE_BUS] = { 0x1f0, 0x170 };
+static const int ide_iobase2[MAX_IDE_BUS] = { 0x3f6, 0x376 };
+static const int ide_irq[MAX_IDE_BUS] = { 14, 15 };
+
+static void deskpro_xe466_init(MachineState *machine)
+{
+    PCMachineState *pcms = PC_MACHINE(machine);
+    PCMachineClass *pcmc = PC_MACHINE_GET_CLASS(pcms);
+    X86MachineState *x86ms = X86_MACHINE(machine);
+    MemoryRegion *system_memory = get_system_memory();
+    ISABus *isa_bus;
+    GSIState *gsi_state;
+    DriveInfo *hd[MAX_IDE_BUS * MAX_IDE_DEVS];
+    uint32_t irq;
+    int i;
+
+    if (machine->ram_size > DESKPRO_XE466_MAX_RAM) {
+        error_report("Too much memory for this machine: %" PRId64 " MiB, "
+                     "maximum %" PRId64 " MiB", machine->ram_size / MiB,
+                     (int64_t)(DESKPRO_XE466_MAX_RAM / MiB));
+        exit(1);
+    }
+
+    pcms->max_ram_below_4g = DESKPRO_XE466_MAX_RAM;
+    x86ms->above_4g_mem_size = 0;
+    x86ms->below_4g_mem_size = machine->ram_size;
+
+    x86_cpus_init(x86ms, pcmc->default_cpu_version);
+    pc_memory_init(pcms, system_memory, system_memory, 0);
+
+    gsi_state = pc_gsi_create(&x86ms->gsi, false);
+    isa_bus = isa_bus_new(NULL, system_memory, get_system_io(), &error_abort);
+    isa_bus_register_input_irqs(isa_bus, x86ms->gsi);
+
+    x86ms->rtc = isa_new(TYPE_MC146818_RTC);
+    qdev_prop_set_int32(DEVICE(x86ms->rtc), "base_year", 1900);
+    isa_realize_and_unref(x86ms->rtc, isa_bus, &error_fatal);
+    irq = object_property_get_uint(OBJECT(x86ms->rtc), "irq", &error_fatal);
+    isa_connect_gpio_out(ISA_DEVICE(x86ms->rtc), 0, irq);
+
+    i8257_dma_init(OBJECT(machine), isa_bus, 0);
+    pcms->hpet_enabled = false;
+    pc_i8259_create(isa_bus, gsi_state->i8259_irq);
+    x86_register_ferr_irq(x86ms->gsi[13]);
+
+    isa_create_simple(isa_bus, TYPE_COMPAQ_XE_CHIPSET);
+
+    pc_vga_init(isa_bus, NULL);
+
+    /* the system ROM polls the DRAM refresh bit of port 0x61 with timeouts */
+    object_property_set_bool(OBJECT(pcms->pcspk), "timed-refresh", true,
+                             &error_fatal);
+    pc_basic_device_init(pcms, isa_bus, x86ms->gsi, x86ms->rtc,
+                         !MACHINE_CLASS(pcmc)->no_floppy, 0x4);
+
+    ide_drive_get(hd, ARRAY_SIZE(hd));
+    for (i = 0; i < MAX_IDE_BUS; i++) {
+        ISADevice *dev;
+        char busname[] = "ide.0";
+
+        dev = isa_ide_init(isa_bus, ide_iobase[i], ide_iobase2[i], ide_irq[i],
+                           hd[MAX_IDE_DEVS * i], hd[MAX_IDE_DEVS * i + 1]);
+        busname[4] = '0' + i;
+        pcms->idebus[i] = qdev_get_child_bus(DEVICE(dev), busname);
+    }
+}
+
+static void deskpro_xe466_machine_options(MachineClass *m)
+{
+    PCMachineClass *pcmc = PC_MACHINE_CLASS(m);
+
+    m->desc = "Compaq Deskpro XE 466 (486DX2/66, EISA)";
+    m->max_cpus = 1;
+    m->option_rom_has_mr = true;
+    m->rom_file_has_mr = false;
+    m->default_ram_size = DESKPRO_XE466_DEFAULT_RAM;
+    m->default_cpu_type = X86_CPU_TYPE_NAME("486");
+    m->default_nic = NULL;
+    m->no_floppy = !module_object_class_by_name(TYPE_ISA_FDC);
+    m->no_parallel = !module_object_class_by_name(TYPE_ISA_PARALLEL);
+    pcmc->pci_enabled = false;
+    pcmc->has_acpi_build = false;
+    pcmc->smbios_defaults = false;
+    pcmc->gigabyte_align = false;
+    pcmc->smbios_legacy_mode = true;
+    pcmc->has_reserved_memory = false;
+}
+
+DEFINE_PC_MACHINE(deskpro_xe466, "deskpro-xe466", deskpro_xe466_init,
+                  deskpro_xe466_machine_options);
