@@ -9,6 +9,7 @@
 
 #include "hw/isa/isa.h"
 #include "qom/object.h"
+#include "hw/rtc/mc146818rtc.h"
 
 #define TYPE_COMPAQ_XE_CHIPSET "compaq-xe-chipset"
 OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
@@ -51,6 +52,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 #define COMPAQ_XE_MEMCTL_ENTRIES    (COMPAQ_XE_MEMCTL_LIMIT >> \
                                      COMPAQ_XE_MEMCTL_BLOCK_BITS)
 
+/*
+ * Battery-backed state, saved to the optional "drive" (raw image):
+ * 0x000-0x07F CMOS (RTC time registers are not restored), 0x080-0x27F
+ * paged register file.
+ */
+#define COMPAQ_XE_NVRAM_CMOS        0x000
+#define COMPAQ_XE_NVRAM_CMOS_SIZE   128
+#define COMPAQ_XE_NVRAM_CMOS_FIRST  0x0E    /* after the clock registers */
+#define COMPAQ_XE_NVRAM_PAGED       0x080
+#define COMPAQ_XE_NVRAM_SIZE        (COMPAQ_XE_NVRAM_PAGED + \
+                                     COMPAQ_XE_PAGED_REGS)
+#define COMPAQ_XE_NVRAM_SYNC_MS     1000
+
 typedef struct CompaqXeShadowSeg {
     MemoryRegion ram;       /* shadow RAM, read and (optionally) written */
     MemoryRegion copy;      /* reads ROM, writes go to shadow RAM */
@@ -73,6 +87,12 @@ struct CompaqXeChipsetState {
     MemoryRegion memctl_latch_low;      /* 0x00000-0xEFFFF */
     MemoryRegion memctl_latch_high;     /* 1 MB - 256 MB */
     uint16_t memctl_map[COMPAQ_XE_MEMCTL_ENTRIES];
+
+    BlockBackend *blk;
+    MC146818RtcState *rtc;
+    QEMUTimer *nvram_timer;
+    bool nvram_loaded;
+    uint8_t nvram_saved[COMPAQ_XE_NVRAM_SIZE];
 
     uint8_t bank;
     uint8_t paged[COMPAQ_XE_PAGED_REGS];

@@ -14,6 +14,10 @@
 #include "hw/misc/compaq_xe_chipset.h"
 #include "qapi/error.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "qemu/timer.h"
+#include "qemu/error-report.h"
+#include "system/block-backend.h"
 #include "migration/vmstate.h"
 #include "trace.h"
 
@@ -152,6 +156,77 @@ static void board_write(void *opaque, hwaddr offset, uint64_t value,
         update_memctl(s);
         break;
     }
+}
+
+/* Battery-backed CMOS and paged registers */
+
+static void nvram_snapshot(CompaqXeChipsetState *s, uint8_t *buf)
+{
+    int i;
+
+    for (i = 0; i < COMPAQ_XE_NVRAM_CMOS_SIZE; i++) {
+        buf[COMPAQ_XE_NVRAM_CMOS + i] =
+            mc146818rtc_get_cmos_data(s->rtc, i);
+    }
+    memcpy(buf + COMPAQ_XE_NVRAM_PAGED, s->paged, COMPAQ_XE_PAGED_REGS);
+}
+
+static void nvram_sync(void *opaque)
+{
+    CompaqXeChipsetState *s = opaque;
+    uint8_t now[COMPAQ_XE_NVRAM_SIZE];
+
+    nvram_snapshot(s, now);
+    /* the clock registers change every second and are not restored */
+    memcpy(now, s->nvram_saved, COMPAQ_XE_NVRAM_CMOS_FIRST);
+
+    if (memcmp(now, s->nvram_saved, sizeof(now))) {
+        if (blk_pwrite(s->blk, 0, sizeof(now), now, 0) < 0) {
+            error_report("compaq-xe-chipset: failed to write NVRAM image");
+        } else {
+            memcpy(s->nvram_saved, now, sizeof(now));
+        }
+    }
+    timer_mod(s->nvram_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+              COMPAQ_XE_NVRAM_SYNC_MS);
+}
+
+static void nvram_load(CompaqXeChipsetState *s)
+{
+    int i;
+
+    for (i = COMPAQ_XE_NVRAM_CMOS_FIRST; i < COMPAQ_XE_NVRAM_CMOS_SIZE; i++) {
+        mc146818rtc_set_cmos_data(s->rtc, i,
+                                  s->nvram_saved[COMPAQ_XE_NVRAM_CMOS + i]);
+    }
+    memcpy(s->paged, s->nvram_saved + COMPAQ_XE_NVRAM_PAGED,
+           COMPAQ_XE_PAGED_REGS);
+}
+
+static bool nvram_init(CompaqXeChipsetState *s, Error **errp)
+{
+    if (!s->blk) {
+        return true;
+    }
+    if (blk_getlength(s->blk) < COMPAQ_XE_NVRAM_SIZE) {
+        error_setg(errp, "compaq-xe-chipset: NVRAM image must be at least "
+                   "%d bytes", COMPAQ_XE_NVRAM_SIZE);
+        return false;
+    }
+    if (!blk_supports_write_perm(s->blk)) {
+        error_setg(errp, "compaq-xe-chipset: NVRAM image is read-only");
+        return false;
+    }
+    if (blk_set_perm(s->blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+                     BLK_PERM_ALL, errp) < 0) {
+        return false;
+    }
+    if (blk_pread(s->blk, 0, COMPAQ_XE_NVRAM_SIZE, s->nvram_saved, 0) < 0) {
+        error_setg(errp, "compaq-xe-chipset: failed to read NVRAM image");
+        return false;
+    }
+    s->nvram_timer = timer_new_ms(QEMU_CLOCK_REALTIME, nvram_sync, s);
+    return true;
 }
 
 /* Shadow RAM for E0000-FFFFF, controlled by the relocation register */
@@ -317,6 +392,13 @@ static void compaq_xe_chipset_reset(DeviceState *dev)
         COMPAQ_XE_RELOC_READ_ROM | COMPAQ_XE_RELOC_E000_WP;
     memset(s->post, 0, sizeof(s->post));
     memset(s->shadow_filled, 0, sizeof(s->shadow_filled));
+    /* battery-backed: restore only at power-on, not on CPU/system resets */
+    if (s->blk && !s->nvram_loaded) {
+        nvram_load(s);
+        s->nvram_loaded = true;
+        timer_mod(s->nvram_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                  COMPAQ_XE_NVRAM_SYNC_MS);
+    }
     update_video_rom(s);
     update_shadow(s);
     update_memctl(s);
@@ -345,8 +427,11 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
     isa_register_ioport(isa, &s->window_io, COMPAQ_XE_WINDOW_BASE);
     isa_register_ioport(isa, &s->post_io, COMPAQ_XE_POST_BASE);
 
-    if (!s->bios) {
-        error_setg(errp, "compaq-xe-chipset: 'bios' link not set");
+    if (!s->bios || !s->rtc) {
+        error_setg(errp, "compaq-xe-chipset: 'bios' and 'rtc' links required");
+        return;
+    }
+    if (!nvram_init(s, errp)) {
         return;
     }
     memory_region_init_alias(&s->video_rom, obj, "compaq-xe-video-rom",
@@ -406,6 +491,9 @@ static const VMStateDescription vmstate_compaq_xe_chipset = {
 static const Property compaq_xe_chipset_properties[] = {
     DEFINE_PROP_LINK("bios", CompaqXeChipsetState, bios, TYPE_MEMORY_REGION,
                      MemoryRegion *),
+    DEFINE_PROP_LINK("rtc", CompaqXeChipsetState, rtc, TYPE_MC146818_RTC,
+                     MC146818RtcState *),
+    DEFINE_PROP_DRIVE("drive", CompaqXeChipsetState, blk),
 };
 
 static void compaq_xe_chipset_class_init(ObjectClass *klass, const void *data)

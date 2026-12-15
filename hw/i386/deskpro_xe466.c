@@ -82,6 +82,8 @@ static void deskpro_xe466_init(MachineState *machine)
     chipset = isa_new(TYPE_COMPAQ_XE_CHIPSET);
     object_property_set_link(OBJECT(chipset), "bios", OBJECT(&x86ms->bios),
                              &error_fatal);
+    object_property_set_link(OBJECT(chipset), "rtc", OBJECT(x86ms->rtc),
+                             &error_fatal);
     isa_realize_and_unref(chipset, isa_bus, &error_fatal);
 
     isa_create_simple(isa_bus, TYPE_COMPAQ_QVISION);
