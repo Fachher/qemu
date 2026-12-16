@@ -805,9 +805,21 @@ void helper_fldcw(CPUX86State *env, uint32_t val)
     cpu_set_fpuc(env, val);
 }
 
+/*
+ * Clearing FPSW.ES deasserts FERR#, and the chipset then deasserts IGNNE#
+ * (see cpu_set_fpus); FNCLEX and FNINIT clear it as well.
+ */
+static void fpu_clear_ferr(CPUX86State *env)
+{
+#if !defined(CONFIG_USER_ONLY)
+    cpu_clear_ignne();
+#endif
+}
+
 void helper_fclex(CPUX86State *env)
 {
     env->fpus &= 0x7f00;
+    fpu_clear_ferr(env);
 }
 
 void helper_fwait(CPUX86State *env)
@@ -820,6 +832,7 @@ void helper_fwait(CPUX86State *env)
 static void do_fninit(CPUX86State *env)
 {
     env->fpus = 0;
+    fpu_clear_ferr(env);
     env->fpstt = 0;
     env->fpcs = 0;
     env->fpds = 0;
