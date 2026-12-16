@@ -35,21 +35,50 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 #define COMPAQ_XE_REG_RELOC         0x878
 #define COMPAQ_XE_RELOC_READ_ROM    0x01    /* 1: E0000-FFFFF reads ROM */
 #define COMPAQ_XE_RELOC_WRITE       0x02    /* 1: shadow RAM writable */
-#define COMPAQ_XE_RELOC_E000_WP     0x08    /* 0: E0000-EFFFF writable */
+/*
+ * 1: the E0000-EFFFF half of the shadow RAM is switched off (reads float to
+ * FF, measured under DOS); 0: it is mapped and writable. POST clears it only
+ * to copy the video BIOS there (F000:17FF).
+ */
+#define COMPAQ_XE_RELOC_E000_OFF    0x08
 #define COMPAQ_XE_SHADOW_BASE       0xE0000
 #define COMPAQ_XE_SHADOW_SEG_SIZE   0x10000
 #define COMPAQ_XE_SHADOW_SEGS       2       /* E000, F000 */
 
 /*
- * Memory controller address translation: with 0xC62 bit 1 set, a memory
- * write latches the entry in 0xC60/0xC61 for the 128 KB block written to.
+ * Memory controller address translation: every logical 128 KB block maps to
+ * a 128 KB block of one 4 MB DRAM bank. With 0xC62 bit 1 set, a memory write
+ * to a block at an offset with bit 2 clear latches the entry in 0xC60/0xC61
+ * for that block; a write with bit 2 set (POST uses +04h, +104h, +10Ch)
+ * loads the block's current entry into 0xC60/0xC61 instead. On the real
+ * machine a memory read in program mode does the same.
+ *
+ * Entry (measured on the real machine): bits 11-8 = bank (0 = first bank,
+ * then F, E, D, ...), bits 4-0 = block inside the bank. 0xA000 is written to
+ * blocks without memory (bit 13 = unmapped, assumed). Bit 7 is set on the
+ * block C0000 entry that shows the shadowed video BIOS and transiently on
+ * E0000: taken as write protection. Bit 15 is set while sizing and testing
+ * memory; its meaning is unknown and it is ignored.
  */
 #define COMPAQ_XE_REG_MEMCTL_DATA   0xC60
 #define COMPAQ_XE_REG_MEMCTL_CTL    0xC62
 #define COMPAQ_XE_MEMCTL_PROGRAM    0x02
+#define COMPAQ_XE_MEMCTL_CTL_ONES   0xFC    /* bits 7-2 read as 1 */
 #define COMPAQ_XE_MEMCTL_BLOCK_BITS 17
+#define COMPAQ_XE_MEMCTL_BLOCK_SIZE (1 << COMPAQ_XE_MEMCTL_BLOCK_BITS)
 #define COMPAQ_XE_MEMCTL_LIMIT      0x10000000
 #define COMPAQ_XE_MEMCTL_ENTRIES    (COMPAQ_XE_MEMCTL_LIMIT >> \
+                                     COMPAQ_XE_MEMCTL_BLOCK_BITS)
+/* logical blocks that can hold memory: the machine takes at most 64 MB */
+#define COMPAQ_XE_MEMCTL_MAPPABLE   ((64 << 20) >> COMPAQ_XE_MEMCTL_BLOCK_BITS)
+#define COMPAQ_XE_MEMCTL_UNMAPPED   0x2000
+#define COMPAQ_XE_MEMCTL_READONLY   0x0080
+#define COMPAQ_XE_MEMCTL_QUERY      0x04    /* offset bit: read the entry */
+#define COMPAQ_XE_MEMCTL_BANK_SHIFT 8
+#define COMPAQ_XE_MEMCTL_BANK_MASK  0x0F
+#define COMPAQ_XE_MEMCTL_INDEX_MASK 0x1F
+#define COMPAQ_XE_DRAM_BANK_SIZE    (4 << 20)
+#define COMPAQ_XE_SHADOW_BLOCK      (COMPAQ_XE_SHADOW_BASE >> \
                                      COMPAQ_XE_MEMCTL_BLOCK_BITS)
 
 /*
@@ -66,8 +95,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 #define COMPAQ_XE_NVRAM_SYNC_MS     1000
 
 typedef struct CompaqXeShadowSeg {
-    MemoryRegion ram;       /* shadow RAM, read and (optionally) written */
-    MemoryRegion copy;      /* reads ROM, writes go to shadow RAM */
+    MemoryRegion ram;       /* DRAM behind logical block E0000, via 0x878 */
+    MemoryRegion copy;      /* reads ROM, writes go to that DRAM */
+    MemoryRegion off;       /* E000 half switched off: open bus */
     hwaddr base;
     uint64_t rom_offset;    /* offset of this segment in the BIOS image */
 } CompaqXeShadowSeg;
@@ -82,12 +112,14 @@ struct CompaqXeChipsetState {
     MemoryRegion post_io;
     MemoryRegion video_rom;
     MemoryRegion *bios;
-    MemoryRegion *ram;      /* system RAM, read through while programming */
+    MemoryRegion *ram;      /* the DRAM banks, bank n at n * 4 MB */
+    AddressSpace dram_as;   /* DRAM by physical (bank) address */
     CompaqXeShadowSeg shadow[COMPAQ_XE_SHADOW_SEGS];
-    bool shadow_filled[COMPAQ_XE_SHADOW_SEGS];
     MemoryRegion memctl_latch_low;      /* 0x00000-0xEFFFF */
     MemoryRegion memctl_latch_high;     /* 1 MB - 256 MB */
+    MemoryRegion memctl_block[COMPAQ_XE_MEMCTL_MAPPABLE];
     uint16_t memctl_map[COMPAQ_XE_MEMCTL_ENTRIES];
+    bool memctl_powered;    /* the table survives CPU resets */
 
     BlockBackend *blk;
     MC146818RtcState *rtc;

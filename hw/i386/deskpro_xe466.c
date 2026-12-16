@@ -41,6 +41,7 @@ static void deskpro_xe466_init(MachineState *machine)
     PCMachineClass *pcmc = PC_MACHINE_GET_CLASS(pcms);
     X86MachineState *x86ms = X86_MACHINE(machine);
     MemoryRegion *system_memory = get_system_memory();
+    MemoryRegion *ram_below_4g;
     ISABus *isa_bus;
     ISADevice *chipset;
     GSIState *gsi_state;
@@ -61,6 +62,13 @@ static void deskpro_xe466_init(MachineState *machine)
 
     x86_cpus_init(x86ms, pcmc->default_cpu_version);
     pc_memory_init(pcms, system_memory, system_memory, 0);
+    /* RAM is mapped by the chipset's address translation, not 1:1 */
+    QTAILQ_FOREACH(ram_below_4g, &system_memory->subregions, subregions_link) {
+        if (!strcmp(memory_region_name(ram_below_4g), "ram-below-4g")) {
+            memory_region_del_subregion(system_memory, ram_below_4g);
+            break;
+        }
+    }
     /* system ROM is a real ROM; shadow RAM is controlled by the chipset */
     memory_region_set_readonly(&x86ms->bios, true);
 

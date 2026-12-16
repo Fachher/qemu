@@ -69,7 +69,62 @@ static void update_video_rom(CompaqXeChipsetState *s)
     memory_region_set_enabled(&s->video_rom, ctl & COMPAQ_XE_VIDEO_ROM_MAP);
 }
 
-/* Memory controller address translation programming */
+/* Memory controller address translation */
+
+static void update_shadow(CompaqXeChipsetState *s);
+
+/* DRAM address of the block an entry selects; false if there is none */
+static bool memctl_dram_addr(CompaqXeChipsetState *s, uint16_t entry,
+                             hwaddr *addr)
+{
+    unsigned nibble = (entry >> COMPAQ_XE_MEMCTL_BANK_SHIFT) &
+                      COMPAQ_XE_MEMCTL_BANK_MASK;
+    unsigned bank = nibble ? 16 - nibble : 0;
+
+    if (entry & COMPAQ_XE_MEMCTL_UNMAPPED) {
+        return false;
+    }
+    *addr = (hwaddr)bank * COMPAQ_XE_DRAM_BANK_SIZE +
+            (entry & COMPAQ_XE_MEMCTL_INDEX_MASK) * COMPAQ_XE_MEMCTL_BLOCK_SIZE;
+    return *addr + COMPAQ_XE_MEMCTL_BLOCK_SIZE <= memory_region_size(s->ram);
+}
+
+static void update_memctl_block(CompaqXeChipsetState *s, unsigned block)
+{
+    MemoryRegion *mr = &s->memctl_block[block];
+    uint16_t entry = s->memctl_map[block];
+    hwaddr addr;
+    bool mapped = memctl_dram_addr(s, entry, &addr);
+
+    if (mapped) {
+        memory_region_set_alias_offset(mr, addr);
+    }
+    memory_region_set_readonly(mr, entry & COMPAQ_XE_MEMCTL_READONLY);
+    memory_region_set_enabled(mr, mapped);
+}
+
+static void update_memctl_map(CompaqXeChipsetState *s)
+{
+    unsigned block;
+
+    memory_region_transaction_begin();
+    for (block = 0; block < COMPAQ_XE_MEMCTL_MAPPABLE; block++) {
+        update_memctl_block(s, block);
+    }
+    memory_region_transaction_commit();
+}
+
+/* power-on state: the first bank mapped 1:1 */
+static void memctl_power_on(CompaqXeChipsetState *s)
+{
+    unsigned block;
+
+    for (block = 0; block < COMPAQ_XE_MEMCTL_ENTRIES; block++) {
+        s->memctl_map[block] = block <= COMPAQ_XE_MEMCTL_INDEX_MASK ?
+                               block : COMPAQ_XE_MEMCTL_UNMAPPED;
+    }
+
+}
 
 static uint16_t memctl_latch(CompaqXeChipsetState *s)
 {
@@ -83,33 +138,67 @@ static void update_memctl(CompaqXeChipsetState *s)
     uint8_t ctl = s->board[COMPAQ_XE_REG_MEMCTL_CTL - COMPAQ_XE_BOARD_BASE];
     bool program = ctl & COMPAQ_XE_MEMCTL_PROGRAM;
 
+    if (!program) {
+        /* 0xC60 reads 0000 outside program mode on the real machine */
+        s->board[COMPAQ_XE_REG_MEMCTL_DATA - COMPAQ_XE_BOARD_BASE] = 0;
+        s->board[COMPAQ_XE_REG_MEMCTL_DATA - COMPAQ_XE_BOARD_BASE + 1] = 0;
+    }
     memory_region_transaction_begin();
     memory_region_set_enabled(&s->memctl_latch_low, program);
     memory_region_set_enabled(&s->memctl_latch_high, program);
     memory_region_transaction_commit();
 }
 
-static void memctl_program(CompaqXeChipsetState *s, hwaddr addr)
+static void memctl_access(CompaqXeChipsetState *s, hwaddr addr)
 {
     unsigned block = addr >> COMPAQ_XE_MEMCTL_BLOCK_BITS;
-    uint16_t entry = memctl_latch(s);
+    unsigned data = COMPAQ_XE_REG_MEMCTL_DATA - COMPAQ_XE_BOARD_BASE;
+    uint16_t entry;
 
+    if (addr & COMPAQ_XE_MEMCTL_QUERY) {
+        entry = s->memctl_map[block];
+        trace_compaq_xe_memctl_query(addr, block, entry);
+        s->board[data] = entry;
+        s->board[data + 1] = entry >> 8;
+        return;
+    }
+    entry = memctl_latch(s);
     trace_compaq_xe_memctl_program(addr, block, entry);
+    if (s->memctl_map[block] == entry) {
+        return;
+    }
     s->memctl_map[block] = entry;
+    if (block >= COMPAQ_XE_MEMCTL_MAPPABLE) {
+        return;
+    }
+    memory_region_transaction_begin();
+    update_memctl_block(s, block);
+    if (block == COMPAQ_XE_SHADOW_BLOCK) {
+        update_shadow(s);
+    }
+    memory_region_transaction_commit();
 }
 
 /*
  * Only writes latch an entry; reads in program mode reach the DRAM as usual
- * (the CPU keeps fetching instructions). The holes A0000-EFFFF read as ~0.
+ * (the CPU keeps fetching instructions). The real controller also loads the
+ * block's entry into 0xC60 on a read; that is not modelled, because data
+ * reads cannot be told apart from instruction fetches here.
  */
 static uint64_t memctl_latch_read(CompaqXeChipsetState *s, hwaddr addr,
                                   unsigned size)
 {
-    if (!s->ram || (addr >= 0xA0000 && addr < 0x100000) ||
-        addr + size > memory_region_size(s->ram)) {
+    unsigned block = addr >> COMPAQ_XE_MEMCTL_BLOCK_BITS;
+    hwaddr dram;
+    uint8_t buf[8];
+
+    if ((addr >= 0xA0000 && addr < 0x100000) ||
+        !memctl_dram_addr(s, s->memctl_map[block], &dram)) {
         return ~0ULL;
     }
-    return ldn_le_p((uint8_t *)memory_region_get_ram_ptr(s->ram) + addr, size);
+    dram += addr & (COMPAQ_XE_MEMCTL_BLOCK_SIZE - 1);
+    address_space_read(&s->dram_as, dram, MEMTXATTRS_UNSPECIFIED, buf, size);
+    return ldn_le_p(buf, size);
 }
 
 static uint64_t memctl_latch_low_read(void *opaque, hwaddr offset,
@@ -127,13 +216,13 @@ static uint64_t memctl_latch_high_read(void *opaque, hwaddr offset,
 static void memctl_latch_low_write(void *opaque, hwaddr offset,
                                    uint64_t value, unsigned size)
 {
-    memctl_program(opaque, offset);
+    memctl_access(opaque, offset);
 }
 
 static void memctl_latch_high_write(void *opaque, hwaddr offset,
                                     uint64_t value, unsigned size)
 {
-    memctl_program(opaque, 0x100000 + offset);
+    memctl_access(opaque, 0x100000 + offset);
 }
 
 static const MemoryRegionOps memctl_latch_low_ops = {
@@ -156,9 +245,13 @@ static uint64_t board_read(void *opaque, hwaddr offset, unsigned size)
 {
     CompaqXeChipsetState *s = opaque;
 
-    trace_compaq_xe_board_read(COMPAQ_XE_BOARD_BASE + offset,
-                               s->board[offset]);
-    return s->board[offset];
+    uint8_t value = s->board[offset];
+
+    if (COMPAQ_XE_BOARD_BASE + offset == COMPAQ_XE_REG_MEMCTL_CTL) {
+        value |= COMPAQ_XE_MEMCTL_CTL_ONES;
+    }
+    trace_compaq_xe_board_read(COMPAQ_XE_BOARD_BASE + offset, value);
+    return value;
 }
 
 static void board_write(void *opaque, hwaddr offset, uint64_t value,
@@ -250,42 +343,46 @@ static bool nvram_init(CompaqXeChipsetState *s, Error **errp)
     return true;
 }
 
-/* Shadow RAM for E0000-FFFFF, controlled by the relocation register */
+/*
+ * Shadow RAM for E0000-FFFFF, controlled by the relocation register 0x878:
+ * it is the DRAM block the translation table assigns to logical block E0000.
+ * POST copies itself to 0x30000 while block 0x20000 points at that DRAM
+ * block, then remaps it to E0000 (see docs/qemu-emulation.md).
+ */
 
 static void update_shadow(CompaqXeChipsetState *s)
 {
     uint8_t reloc = s->window[COMPAQ_XE_REG_RELOC - COMPAQ_XE_WINDOW_BASE];
     bool read_rom = reloc & COMPAQ_XE_RELOC_READ_ROM;
+    hwaddr dram;
+    bool mapped = memctl_dram_addr(s, s->memctl_map[COMPAQ_XE_SHADOW_BLOCK],
+                                   &dram);
     int i;
 
     memory_region_transaction_begin();
     for (i = 0; i < COMPAQ_XE_SHADOW_SEGS; i++) {
         CompaqXeShadowSeg *seg = &s->shadow[i];
+        bool off = i == 0 && (reloc & COMPAQ_XE_RELOC_E000_OFF);
         bool writable = (reloc & COMPAQ_XE_RELOC_WRITE) ||
-                        (i == 0 && !(reloc & COMPAQ_XE_RELOC_E000_WP));
+                        (i == 0 && !off);
+        bool copy = read_rom && writable && mapped;
 
-        if (read_rom && writable && !seg->copy.enabled) {
+        if (copy && !seg->copy.enabled) {
             /* the BIOS image is loaded at reset, so refresh the ROM view */
             memcpy(memory_region_get_ram_ptr(&seg->copy),
                    (uint8_t *)memory_region_get_ram_ptr(s->bios) +
                    seg->rom_offset, COMPAQ_XE_SHADOW_SEG_SIZE);
         }
-        /*
-         * Interim: on real hardware the ROM copies itself to 0x20000-0x3FFFF
-         * and the memory controller (0xC60/0xC62 address translation, not
-         * modelled yet) remaps that RAM to FE0000, which 0x878 relocates to
-         * E0000-FFFFF. Until the translation table is emulated, fill the
-         * shadow with the ROM image the first time it is mapped.
-         */
-        if (!read_rom && !seg->ram.enabled && !s->shadow_filled[i]) {
-            memcpy(memory_region_get_ram_ptr(&seg->ram),
-                   (uint8_t *)memory_region_get_ram_ptr(s->bios) +
-                   seg->rom_offset, COMPAQ_XE_SHADOW_SEG_SIZE);
-            s->shadow_filled[i] = true;
+        if (mapped) {
+            memory_region_set_alias_offset(&seg->ram,
+                                           dram + i * COMPAQ_XE_SHADOW_SEG_SIZE);
         }
         memory_region_set_readonly(&seg->ram, !writable);
-        memory_region_set_enabled(&seg->ram, !read_rom);
-        memory_region_set_enabled(&seg->copy, read_rom && writable);
+        memory_region_set_enabled(&seg->ram, !read_rom && !off && mapped);
+        memory_region_set_enabled(&seg->copy, copy);
+        if (i == 0) {
+            memory_region_set_enabled(&seg->off, !read_rom && off);
+        }
     }
     memory_region_transaction_commit();
 }
@@ -302,10 +399,30 @@ static void shadow_copy_write(void *opaque, hwaddr offset, uint64_t value,
                               unsigned size)
 {
     CompaqXeShadowSeg *seg = opaque;
-    uint8_t *ram = memory_region_get_ram_ptr(&seg->ram);
+    CompaqXeChipsetState *s = COMPAQ_XE_CHIPSET(seg->ram.owner);
+    hwaddr dram = seg->ram.alias_offset + offset;
+    uint8_t buf[8];
 
-    stn_le_p(ram + offset, size, value);
+    stn_le_p(buf, size, value);
+    address_space_write(&s->dram_as, dram, MEMTXATTRS_UNSPECIFIED, buf, size);
 }
+
+static uint64_t shadow_off_read(void *opaque, hwaddr offset, unsigned size)
+{
+    return ~0ULL;
+}
+
+static void shadow_off_write(void *opaque, hwaddr offset, uint64_t value,
+                             unsigned size)
+{
+}
+
+static const MemoryRegionOps shadow_off_ops = {
+    .read = shadow_off_read,
+    .write = shadow_off_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
 
 static const MemoryRegionOps shadow_copy_ops = {
     .read = shadow_copy_read,
@@ -326,12 +443,10 @@ static bool shadow_init(CompaqXeChipsetState *s, MemoryRegion *sysmem,
         seg->rom_offset = bios_size - 2 * COMPAQ_XE_SHADOW_SEG_SIZE +
                      i * COMPAQ_XE_SHADOW_SEG_SIZE;
 
-        if (!memory_region_init_ram(&seg->ram, OBJECT(s),
-                                    i ? "compaq-xe-shadow-f000"
-                                      : "compaq-xe-shadow-e000",
-                                    COMPAQ_XE_SHADOW_SEG_SIZE, errp)) {
-            return false;
-        }
+        memory_region_init_alias(&seg->ram, OBJECT(s),
+                                 i ? "compaq-xe-shadow-f000"
+                                   : "compaq-xe-shadow-e000",
+                                 s->ram, 0, COMPAQ_XE_SHADOW_SEG_SIZE);
         if (!memory_region_init_rom_device(&seg->copy, OBJECT(s),
                                            &shadow_copy_ops, seg,
                                            i ? "compaq-xe-romcopy-f000"
@@ -341,6 +456,14 @@ static bool shadow_init(CompaqXeChipsetState *s, MemoryRegion *sysmem,
         }
         memory_region_add_subregion_overlap(sysmem, seg->base, &seg->ram, 3);
         memory_region_add_subregion_overlap(sysmem, seg->base, &seg->copy, 3);
+        if (i == 0) {
+            memory_region_init_io(&seg->off, OBJECT(s), &shadow_off_ops, s,
+                                  "compaq-xe-shadow-e000-off",
+                                  COMPAQ_XE_SHADOW_SEG_SIZE);
+            memory_region_set_enabled(&seg->off, false);
+            memory_region_add_subregion_overlap(sysmem, seg->base,
+                                                &seg->off, 3);
+        }
     }
     return true;
 }
@@ -410,9 +533,14 @@ static void compaq_xe_chipset_reset(DeviceState *dev)
     memset(s->board, 0, sizeof(s->board));
     memset(s->window, 0, sizeof(s->window));
     s->window[COMPAQ_XE_REG_RELOC - COMPAQ_XE_WINDOW_BASE] =
-        COMPAQ_XE_RELOC_READ_ROM | COMPAQ_XE_RELOC_E000_WP;
+        COMPAQ_XE_RELOC_READ_ROM | COMPAQ_XE_RELOC_E000_OFF;
     memset(s->post, 0, sizeof(s->post));
-    memset(s->shadow_filled, 0, sizeof(s->shadow_filled));
+    /* the translation table is not cleared by the CPU resets POST performs */
+    if (!s->memctl_powered) {
+        memctl_power_on(s);
+        s->memctl_powered = true;
+    }
+    update_memctl_map(s);
     /* battery-backed: restore only at power-on, not on CPU/system resets */
     if (s->blk && !s->nvram_loaded) {
         nvram_load(s);
@@ -430,6 +558,7 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
     CompaqXeChipsetState *s = COMPAQ_XE_CHIPSET(dev);
     ISADevice *isa = ISA_DEVICE(dev);
     Object *obj = OBJECT(dev);
+    unsigned i;
 
     memory_region_init_io(&s->paged_data_io, obj, &paged_data_ops, s,
                           "compaq-xe-paged-data", 4);
@@ -448,8 +577,9 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
     isa_register_ioport(isa, &s->window_io, COMPAQ_XE_WINDOW_BASE);
     isa_register_ioport(isa, &s->post_io, COMPAQ_XE_POST_BASE);
 
-    if (!s->bios || !s->rtc) {
-        error_setg(errp, "compaq-xe-chipset: 'bios' and 'rtc' links required");
+    if (!s->bios || !s->rtc || !s->ram) {
+        error_setg(errp, "compaq-xe-chipset: 'ram', 'bios' and 'rtc' links "
+                   "required");
         return;
     }
     if (!nvram_init(s, errp)) {
@@ -473,10 +603,22 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
     memory_region_add_subregion_overlap(isa_address_space(isa), 0x100000,
                                         &s->memctl_latch_high, 10);
 
+    /* the logical address space below 64 MB, one alias per 128 KB block */
+    address_space_init(&s->dram_as, s->ram, "compaq-xe-dram");
+    for (i = 0; i < COMPAQ_XE_MEMCTL_MAPPABLE; i++) {
+        g_autofree char *name = g_strdup_printf("compaq-xe-block-%03x", i);
+
+        memory_region_init_alias(&s->memctl_block[i], obj, name, s->ram, 0,
+                                 COMPAQ_XE_MEMCTL_BLOCK_SIZE);
+        memory_region_set_enabled(&s->memctl_block[i], false);
+        memory_region_add_subregion(isa_address_space(isa),
+                                    (hwaddr)i * COMPAQ_XE_MEMCTL_BLOCK_SIZE,
+                                    &s->memctl_block[i]);
+    }
+
     if (!shadow_init(s, isa_address_space(isa), errp)) {
         return;
     }
-    update_shadow(s);
 
     /* paged registers are battery-backed; keep contents across resets */
     memset(s->paged, 0, sizeof(s->paged));
@@ -485,14 +627,15 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
 static int compaq_xe_chipset_post_load(void *opaque, int version_id)
 {
     update_video_rom(opaque);
+    update_memctl_map(opaque);
     update_shadow(opaque);
     return 0;
 }
 
 static const VMStateDescription vmstate_compaq_xe_chipset = {
     .name = TYPE_COMPAQ_XE_CHIPSET,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(bank, CompaqXeChipsetState),
         VMSTATE_UINT8_ARRAY(paged, CompaqXeChipsetState,
@@ -504,6 +647,7 @@ static const VMStateDescription vmstate_compaq_xe_chipset = {
         VMSTATE_UINT8_ARRAY(post, CompaqXeChipsetState, COMPAQ_XE_POST_SIZE),
         VMSTATE_UINT16_ARRAY(memctl_map, CompaqXeChipsetState,
                              COMPAQ_XE_MEMCTL_ENTRIES),
+        VMSTATE_BOOL(memctl_powered, CompaqXeChipsetState),
         VMSTATE_END_OF_LIST()
     },
     .post_load = compaq_xe_chipset_post_load,
