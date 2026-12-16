@@ -2017,9 +2017,13 @@ static void fdctrl_handle_sense_drive_status(FDCtrl *fdctrl, int direction)
     SET_CUR_DRV(fdctrl, fdctrl->fifo[1] & FD_DOR_SELMASK);
     cur_drv = get_cur_drv(fdctrl);
     cur_drv->head = (fdctrl->fifo[1] >> 2) & 1;
-    /* 1 Byte status back */
+    /*
+     * 1 Byte status back. Without a drive nothing drives the TRK0 line, so
+     * BIOSes that step the head out and wait for TRK0 see no drive there.
+     */
     fdctrl->fifo[0] = (cur_drv->ro << 6) |
-        (cur_drv->track == 0 ? 0x10 : 0x00) |
+        (cur_drv->track == 0 && cur_drv->drive != FLOPPY_DRIVE_TYPE_NONE ?
+         0x10 : 0x00) |
         (cur_drv->head << 2) |
         GET_CUR_DRV(fdctrl) |
         0x28;
