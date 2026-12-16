@@ -41,6 +41,21 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 #define COMPAQ_XE_NMI_SIZE          2
 #define COMPAQ_XE_NMI_SW_ENABLE     0x02
 
+/*
+ * EISA slot 0 indexed configuration: 0xC94 selects the register file, whose
+ * four bytes appear at 0xC98-0xC9B. Index 3 controls the on-board
+ * peripherals: 0xC98 bit 0 = diskette controller enabled, 0xC99 bit 0 = IDE
+ * enabled (bit 1 = secondary address). POST disables each controller and
+ * probes its ports for another one (F000:2333 diskette, F000:3F8A IDE:
+ * 1771-Primary Disk Port Address Assignment Conflict).
+ */
+#define COMPAQ_XE_REG_CFG_INDEX     0xC94
+#define COMPAQ_XE_REG_CFG_DATA      0xC98
+#define COMPAQ_XE_CFG_INDEXES       8
+#define COMPAQ_XE_CFG_PERIPH        3
+#define COMPAQ_XE_PERIPH_FDC_ON     0x01    /* byte 0 */
+#define COMPAQ_XE_PERIPH_IDE_ON     0x01    /* byte 1 */
+
 #define COMPAQ_XE_REG_RELOC         0x878
 #define COMPAQ_XE_RELOC_READ_ROM    0x01    /* 1: E0000-FFFFF reads ROM */
 #define COMPAQ_XE_RELOC_WRITE       0x02    /* 1: shadow RAM writable */
@@ -120,6 +135,8 @@ struct CompaqXeChipsetState {
     MemoryRegion window_io;
     MemoryRegion post_io;
     MemoryRegion nmi_io;
+    MemoryRegion fdc_off[2];    /* 0x3F0-0x3F5, 0x3F7 */
+    MemoryRegion ide_off[2];    /* 0x1F0-0x1F7, 0x3F6 */
     MemoryRegion video_rom;
     MemoryRegion *bios;
     MemoryRegion *ram;      /* the DRAM banks, bank n at n * 4 MB */
@@ -140,6 +157,7 @@ struct CompaqXeChipsetState {
     uint8_t bank;
     uint8_t paged[COMPAQ_XE_PAGED_REGS];
     uint8_t board[COMPAQ_XE_BOARD_SIZE];
+    uint8_t cfg[COMPAQ_XE_CFG_INDEXES][4];  /* 0xC98-0xC9B per 0xC94 index */
     uint8_t window[COMPAQ_XE_WINDOW_SIZE];
     uint8_t post[COMPAQ_XE_POST_SIZE];
     uint8_t nmi_ctl;

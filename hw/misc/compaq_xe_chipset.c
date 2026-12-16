@@ -240,13 +240,57 @@ static const MemoryRegionOps memctl_latch_high_ops = {
     .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 
+/* On-board diskette and IDE controllers, switched by EISA config index 3 */
+
+static void update_periph(CompaqXeChipsetState *s)
+{
+    const uint8_t *periph = s->cfg[COMPAQ_XE_CFG_PERIPH];
+    bool fdc_on = periph[0] & COMPAQ_XE_PERIPH_FDC_ON;
+    bool ide_on = periph[1] & COMPAQ_XE_PERIPH_IDE_ON;
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        memory_region_set_enabled(&s->fdc_off[i], !fdc_on);
+        memory_region_set_enabled(&s->ide_off[i], !ide_on);
+    }
+}
+
+static uint64_t periph_off_read(void *opaque, hwaddr offset, unsigned size)
+{
+    return ~0ULL;
+}
+
+static void periph_off_write(void *opaque, hwaddr offset, uint64_t value,
+                             unsigned size)
+{
+}
+
+static const MemoryRegionOps periph_off_ops = {
+    .read = periph_off_read,
+    .write = periph_off_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static uint8_t *cfg_reg(CompaqXeChipsetState *s, hwaddr offset)
+{
+    hwaddr port = COMPAQ_XE_BOARD_BASE + offset;
+    uint8_t index = s->board[COMPAQ_XE_REG_CFG_INDEX - COMPAQ_XE_BOARD_BASE];
+
+    if (port >= COMPAQ_XE_REG_CFG_DATA && port < COMPAQ_XE_REG_CFG_DATA + 4 &&
+        index < COMPAQ_XE_CFG_INDEXES) {
+        return &s->cfg[index][port - COMPAQ_XE_REG_CFG_DATA];
+    }
+    return &s->board[offset];
+}
+
 /* System board registers 0xC40-0xC7F and EISA slot 0 space 0xC80-0xCFF */
 
 static uint64_t board_read(void *opaque, hwaddr offset, unsigned size)
 {
     CompaqXeChipsetState *s = opaque;
 
-    uint8_t value = s->board[offset];
+    uint8_t value = *cfg_reg(s, offset);
 
     if (COMPAQ_XE_BOARD_BASE + offset == COMPAQ_XE_REG_MEMCTL_CTL) {
         value |= COMPAQ_XE_MEMCTL_CTL_ONES;
@@ -261,7 +305,8 @@ static void board_write(void *opaque, hwaddr offset, uint64_t value,
     CompaqXeChipsetState *s = opaque;
 
     trace_compaq_xe_board_write(COMPAQ_XE_BOARD_BASE + offset, value);
-    s->board[offset] = value;
+    *cfg_reg(s, offset) = value;
+    update_periph(s);
 
     switch (COMPAQ_XE_BOARD_BASE + offset) {
     case COMPAQ_XE_REG_VIDEO_CTL:
@@ -555,6 +600,10 @@ static void compaq_xe_chipset_reset(DeviceState *dev)
 
     s->bank = 0;
     memset(s->board, 0, sizeof(s->board));
+    memset(s->cfg, 0, sizeof(s->cfg));
+    s->cfg[COMPAQ_XE_CFG_PERIPH][0] = COMPAQ_XE_PERIPH_FDC_ON;
+    s->cfg[COMPAQ_XE_CFG_PERIPH][1] = COMPAQ_XE_PERIPH_IDE_ON;
+    update_periph(s);
     memset(s->window, 0, sizeof(s->window));
     s->window[COMPAQ_XE_REG_RELOC - COMPAQ_XE_WINDOW_BASE] =
         COMPAQ_XE_RELOC_READ_ROM | COMPAQ_XE_RELOC_E000_OFF;
@@ -604,6 +653,31 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
     isa_register_ioport(isa, &s->window_io, COMPAQ_XE_WINDOW_BASE);
     isa_register_ioport(isa, &s->post_io, COMPAQ_XE_POST_BASE);
     isa_register_ioport(isa, &s->nmi_io, COMPAQ_XE_NMI_BASE);
+
+    {
+        static const struct {
+            const char *name;
+            hwaddr base, size;
+            bool ide;
+        } off[] = {
+            { "compaq-xe-fdc-off", 0x3F0, 6, false },
+            { "compaq-xe-fdc-off-dir", 0x3F7, 1, false },
+            { "compaq-xe-ide-off", 0x1F0, 8, true },
+            { "compaq-xe-ide-off-ctl", 0x3F6, 1, true },
+        };
+        MemoryRegion *io = isa_address_space_io(isa);
+        int i;
+
+        for (i = 0; i < ARRAY_SIZE(off); i++) {
+            MemoryRegion *mr = off[i].ide ? &s->ide_off[i & 1]
+                                          : &s->fdc_off[i & 1];
+
+            memory_region_init_io(mr, obj, &periph_off_ops, s, off[i].name,
+                                  off[i].size);
+            memory_region_set_enabled(mr, false);
+            memory_region_add_subregion_overlap(io, off[i].base, mr, 1);
+        }
+    }
 
     if (!s->bios || !s->rtc || !s->ram) {
         error_setg(errp, "compaq-xe-chipset: 'ram', 'bios' and 'rtc' links "
@@ -657,6 +731,7 @@ static int compaq_xe_chipset_post_load(void *opaque, int version_id)
     update_video_rom(opaque);
     update_memctl_map(opaque);
     update_shadow(opaque);
+    update_periph(opaque);
     return 0;
 }
 
@@ -677,6 +752,8 @@ static const VMStateDescription vmstate_compaq_xe_chipset = {
                              COMPAQ_XE_MEMCTL_ENTRIES),
         VMSTATE_BOOL(memctl_powered, CompaqXeChipsetState),
         VMSTATE_UINT8(nmi_ctl, CompaqXeChipsetState),
+        VMSTATE_UINT8_2DARRAY(cfg, CompaqXeChipsetState,
+                              COMPAQ_XE_CFG_INDEXES, 4),
         VMSTATE_END_OF_LIST()
     },
     .post_load = compaq_xe_chipset_post_load,
