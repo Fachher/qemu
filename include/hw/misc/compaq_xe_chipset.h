@@ -32,6 +32,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
  * 0x878: RAM relocation register (memory-mapped at 80C00000h on the
  * Deskpro 386; the INT 15h/87h block move redirects it to this port)
  */
+/*
+ * EISA extended NMI control 0x461 and software NMI port 0x462: with bit 1 of
+ * 0x461 set, a write to 0x462 raises an NMI. POST uses it to check that the
+ * processor takes NMIs (F000:6C42, error 183 otherwise).
+ */
+#define COMPAQ_XE_NMI_BASE          0x461
+#define COMPAQ_XE_NMI_SIZE          2
+#define COMPAQ_XE_NMI_SW_ENABLE     0x02
+
 #define COMPAQ_XE_REG_RELOC         0x878
 #define COMPAQ_XE_RELOC_READ_ROM    0x01    /* 1: E0000-FFFFF reads ROM */
 #define COMPAQ_XE_RELOC_WRITE       0x02    /* 1: shadow RAM writable */
@@ -110,6 +119,7 @@ struct CompaqXeChipsetState {
     MemoryRegion board_io;
     MemoryRegion window_io;
     MemoryRegion post_io;
+    MemoryRegion nmi_io;
     MemoryRegion video_rom;
     MemoryRegion *bios;
     MemoryRegion *ram;      /* the DRAM banks, bank n at n * 4 MB */
@@ -132,6 +142,7 @@ struct CompaqXeChipsetState {
     uint8_t board[COMPAQ_XE_BOARD_SIZE];
     uint8_t window[COMPAQ_XE_WINDOW_SIZE];
     uint8_t post[COMPAQ_XE_POST_SIZE];
+    uint8_t nmi_ctl;
 };
 
 #endif

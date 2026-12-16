@@ -8,6 +8,7 @@ compaq_xe_board_write(unsigned port, uint64_t val) "port 0x%04x <- 0x%02" PRIx64
 compaq_xe_post_code(unsigned port, uint64_t val) "port 0x%02x POST 0x%02" PRIx64
 compaq_xe_memctl_program(uint64_t addr, unsigned block, uint16_t entry) "addr 0x%08" PRIx64 " block 0x%03x <- entry 0x%04x"
 compaq_xe_memctl_query(uint64_t addr, unsigned block, uint16_t entry) "addr 0x%08" PRIx64 " block 0x%03x -> entry 0x%04x"
+compaq_xe_sw_nmi(void) "software NMI"
 
 # allwinner-cpucfg.c
 allwinner_cpucfg_cpu_reset(uint8_t cpu_id, uint32_t reset_addr) "id %u, reset_addr 0x%" PRIx32

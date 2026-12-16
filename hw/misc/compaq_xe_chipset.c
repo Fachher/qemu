@@ -19,6 +19,7 @@
 #include "qemu/error-report.h"
 #include "system/block-backend.h"
 #include "migration/vmstate.h"
+#include "hw/core/nmi.h"
 #include "trace.h"
 
 /* Paged register file: bank select at 0x820, data at 0x800 + (reg % 4) */
@@ -510,6 +511,28 @@ static void post_write(void *opaque, hwaddr offset, uint64_t value,
     s->post[offset] = value;
 }
 
+/* EISA extended NMI control 0x461 / software NMI 0x462 */
+
+static uint64_t nmi_read(void *opaque, hwaddr offset, unsigned size)
+{
+    CompaqXeChipsetState *s = opaque;
+
+    return offset ? 0 : s->nmi_ctl;
+}
+
+static void nmi_write(void *opaque, hwaddr offset, uint64_t value,
+                      unsigned size)
+{
+    CompaqXeChipsetState *s = opaque;
+
+    if (!offset) {
+        s->nmi_ctl = value;
+    } else if (s->nmi_ctl & COMPAQ_XE_NMI_SW_ENABLE) {
+        trace_compaq_xe_sw_nmi();
+        nmi_monitor_handle(0, NULL);
+    }
+}
+
 #define BYTE_IO_OPS(name)                                   \
     static const MemoryRegionOps name##_ops = {             \
         .read = name##_read,                                \
@@ -524,6 +547,7 @@ BYTE_IO_OPS(paged_bank);
 BYTE_IO_OPS(board);
 BYTE_IO_OPS(window);
 BYTE_IO_OPS(post);
+BYTE_IO_OPS(nmi);
 
 static void compaq_xe_chipset_reset(DeviceState *dev)
 {
@@ -535,6 +559,7 @@ static void compaq_xe_chipset_reset(DeviceState *dev)
     s->window[COMPAQ_XE_REG_RELOC - COMPAQ_XE_WINDOW_BASE] =
         COMPAQ_XE_RELOC_READ_ROM | COMPAQ_XE_RELOC_E000_OFF;
     memset(s->post, 0, sizeof(s->post));
+    s->nmi_ctl = 0;
     /* the translation table is not cleared by the CPU resets POST performs */
     if (!s->memctl_powered) {
         memctl_power_on(s);
@@ -570,12 +595,15 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
                           "compaq-xe-window", COMPAQ_XE_WINDOW_SIZE);
     memory_region_init_io(&s->post_io, obj, &post_ops, s,
                           "compaq-xe-post", COMPAQ_XE_POST_SIZE);
+    memory_region_init_io(&s->nmi_io, obj, &nmi_ops, s,
+                          "compaq-xe-nmi", COMPAQ_XE_NMI_SIZE);
 
     isa_register_ioport(isa, &s->paged_data_io, 0x800);
     isa_register_ioport(isa, &s->paged_bank_io, 0x820);
     isa_register_ioport(isa, &s->board_io, COMPAQ_XE_BOARD_BASE);
     isa_register_ioport(isa, &s->window_io, COMPAQ_XE_WINDOW_BASE);
     isa_register_ioport(isa, &s->post_io, COMPAQ_XE_POST_BASE);
+    isa_register_ioport(isa, &s->nmi_io, COMPAQ_XE_NMI_BASE);
 
     if (!s->bios || !s->rtc || !s->ram) {
         error_setg(errp, "compaq-xe-chipset: 'ram', 'bios' and 'rtc' links "
@@ -648,6 +676,7 @@ static const VMStateDescription vmstate_compaq_xe_chipset = {
         VMSTATE_UINT16_ARRAY(memctl_map, CompaqXeChipsetState,
                              COMPAQ_XE_MEMCTL_ENTRIES),
         VMSTATE_BOOL(memctl_powered, CompaqXeChipsetState),
+        VMSTATE_UINT8(nmi_ctl, CompaqXeChipsetState),
         VMSTATE_END_OF_LIST()
     },
     .post_load = compaq_xe_chipset_post_load,
