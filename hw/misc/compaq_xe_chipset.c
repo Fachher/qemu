@@ -98,9 +98,30 @@ static void memctl_program(CompaqXeChipsetState *s, hwaddr addr)
     s->memctl_map[block] = entry;
 }
 
-static uint64_t memctl_latch_read(void *opaque, hwaddr offset, unsigned size)
+/*
+ * Only writes latch an entry; reads in program mode reach the DRAM as usual
+ * (the CPU keeps fetching instructions). The holes A0000-EFFFF read as ~0.
+ */
+static uint64_t memctl_latch_read(CompaqXeChipsetState *s, hwaddr addr,
+                                  unsigned size)
 {
-    return ~0ULL;
+    if (!s->ram || (addr >= 0xA0000 && addr < 0x100000) ||
+        addr + size > memory_region_size(s->ram)) {
+        return ~0ULL;
+    }
+    return ldn_le_p((uint8_t *)memory_region_get_ram_ptr(s->ram) + addr, size);
+}
+
+static uint64_t memctl_latch_low_read(void *opaque, hwaddr offset,
+                                      unsigned size)
+{
+    return memctl_latch_read(opaque, offset, size);
+}
+
+static uint64_t memctl_latch_high_read(void *opaque, hwaddr offset,
+                                       unsigned size)
+{
+    return memctl_latch_read(opaque, 0x100000 + offset, size);
 }
 
 static void memctl_latch_low_write(void *opaque, hwaddr offset,
@@ -116,14 +137,14 @@ static void memctl_latch_high_write(void *opaque, hwaddr offset,
 }
 
 static const MemoryRegionOps memctl_latch_low_ops = {
-    .read = memctl_latch_read,
+    .read = memctl_latch_low_read,
     .write = memctl_latch_low_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static const MemoryRegionOps memctl_latch_high_ops = {
-    .read = memctl_latch_read,
+    .read = memctl_latch_high_read,
     .write = memctl_latch_high_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
@@ -489,6 +510,8 @@ static const VMStateDescription vmstate_compaq_xe_chipset = {
 };
 
 static const Property compaq_xe_chipset_properties[] = {
+    DEFINE_PROP_LINK("ram", CompaqXeChipsetState, ram, TYPE_MEMORY_REGION,
+                     MemoryRegion *),
     DEFINE_PROP_LINK("bios", CompaqXeChipsetState, bios, TYPE_MEMORY_REGION,
                      MemoryRegion *),
     DEFINE_PROP_LINK("rtc", CompaqXeChipsetState, rtc, TYPE_MC146818_RTC,

@@ -82,6 +82,7 @@ struct CompaqXeChipsetState {
     MemoryRegion post_io;
     MemoryRegion video_rom;
     MemoryRegion *bios;
+    MemoryRegion *ram;      /* system RAM, read through while programming */
     CompaqXeShadowSeg shadow[COMPAQ_XE_SHADOW_SEGS];
     bool shadow_filled[COMPAQ_XE_SHADOW_SEGS];
     MemoryRegion memctl_latch_low;      /* 0x00000-0xEFFFF */

@@ -80,6 +80,8 @@ static void deskpro_xe466_init(MachineState *machine)
     x86_register_ferr_irq(x86ms->gsi[13]);
 
     chipset = isa_new(TYPE_COMPAQ_XE_CHIPSET);
+    object_property_set_link(OBJECT(chipset), "ram", OBJECT(machine->ram),
+                             &error_fatal);
     object_property_set_link(OBJECT(chipset), "bios", OBJECT(&x86ms->bios),
                              &error_fatal);
     object_property_set_link(OBJECT(chipset), "rtc", OBJECT(x86ms->rtc),
