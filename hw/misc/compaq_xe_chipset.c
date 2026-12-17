@@ -316,10 +316,16 @@ static uint64_t board_read(void *opaque, hwaddr offset, unsigned size)
 {
     CompaqXeChipsetState *s = opaque;
 
+    hwaddr port = COMPAQ_XE_BOARD_BASE + offset;
     uint8_t value = *cfg_reg(s, offset);
 
-    if (COMPAQ_XE_BOARD_BASE + offset == COMPAQ_XE_REG_MEMCTL_CTL) {
+    if (port == COMPAQ_XE_REG_MEMCTL_CTL) {
         value |= COMPAQ_XE_MEMCTL_CTL_ONES;
+    } else if (port == COMPAQ_XE_REG_BOARD_ID) {
+        value = s->board_id;
+    } else if (port >= COMPAQ_XE_REG_EISA_ID &&
+               port < COMPAQ_XE_REG_EISA_ID + 4) {
+        value = s->eisa_id >> (8 * (port - COMPAQ_XE_REG_EISA_ID));
     }
     trace_compaq_xe_board_read(COMPAQ_XE_BOARD_BASE + offset, value);
     return value;
@@ -806,6 +812,10 @@ static const Property compaq_xe_chipset_properties[] = {
     DEFINE_PROP_LINK("rtc", CompaqXeChipsetState, rtc, TYPE_MC146818_RTC,
                      MC146818RtcState *),
     DEFINE_PROP_DRIVE("drive", CompaqXeChipsetState, blk),
+    DEFINE_PROP_UINT8("board-id", CompaqXeChipsetState, board_id,
+                      COMPAQ_XE_BOARD_ID_DEFAULT),
+    DEFINE_PROP_UINT32("eisa-id", CompaqXeChipsetState, eisa_id,
+                       COMPAQ_XE_EISA_ID_DEFAULT),
 };
 
 static void compaq_xe_chipset_class_init(ObjectClass *klass, const void *data)

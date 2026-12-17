@@ -42,6 +42,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 #define COMPAQ_XE_NMI_SW_ENABLE     0x02
 
 /*
+ * Read-only identification, measured on a Deskpro XE 466 (NVDUMP,
+ * hwtest/results/2026-12-16-nvdump.txt in the bios-remake repo):
+ * board ID 0xC7C = 4Ch, EISA product ID 0xC80-0xC83 = 8E 11 FF 4C
+ * ("CPQFF4C"). INT 15h AX=E800h returns 0xC7C & F4h in BX; ROMPaq's
+ * CPQRED2 driver matches that against its system table (44h = GEMSTON).
+ */
+#define COMPAQ_XE_REG_BOARD_ID      0xC7C
+#define COMPAQ_XE_REG_EISA_ID       0xC80
+#define COMPAQ_XE_BOARD_ID_DEFAULT  0x4C
+#define COMPAQ_XE_EISA_ID_DEFAULT   0x4CFF118E  /* bytes C80h..C83h */
+
+/*
  * EISA slot 0 indexed configuration: 0xC94 selects the register file, whose
  * four bytes appear at 0xC98-0xC9B. Index 3 controls the on-board
  * peripherals: 0xC98 bit 0 = diskette controller enabled, 0xC99 bit 0 = IDE
@@ -168,6 +180,8 @@ struct CompaqXeChipsetState {
     uint8_t bank;
     uint8_t paged[COMPAQ_XE_PAGED_REGS];
     uint8_t board[COMPAQ_XE_BOARD_SIZE];
+    uint8_t board_id;
+    uint32_t eisa_id;
     uint8_t cfg[COMPAQ_XE_CFG_INDEXES][4];  /* 0xC98-0xC9B per 0xC94 index */
     uint8_t window[COMPAQ_XE_WINDOW_SIZE];
     uint8_t post[COMPAQ_XE_POST_SIZE];
