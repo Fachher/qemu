@@ -55,6 +55,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 #define COMPAQ_XE_CFG_PERIPH        3
 #define COMPAQ_XE_PERIPH_FDC_ON     0x01    /* byte 0 */
 #define COMPAQ_XE_PERIPH_IDE_ON     0x01    /* byte 1 */
+/*
+ * Index 0/1: on-board serial ports A/B, index 2: on-board parallel port.
+ * Bytes 0-1 hold the I/O base, byte 3 bit 0 enables the port. POST
+ * switches a port off and probes its address to detect a conflicting card
+ * (1151-1154, 401-403), so a disabled port must float.
+ */
+#define COMPAQ_XE_CFG_SERIAL0       0
+#define COMPAQ_XE_CFG_PARALLEL      2
+#define COMPAQ_XE_PORT_ENABLE       0x01    /* byte 3 */
 
 #define COMPAQ_XE_REG_RELOC         0x878
 #define COMPAQ_XE_RELOC_READ_ROM    0x01    /* 1: E0000-FFFFF reads ROM */
@@ -137,6 +146,8 @@ struct CompaqXeChipsetState {
     MemoryRegion nmi_io;
     MemoryRegion fdc_off[2];    /* 0x3F0-0x3F5, 0x3F7 */
     MemoryRegion ide_off[2];    /* 0x1F0-0x1F7, 0x3F6 */
+    MemoryRegion serial_off[2]; /* configured base, 8 ports */
+    MemoryRegion parallel_off;  /* configured base, 3 ports */
     MemoryRegion video_rom;
     MemoryRegion *bios;
     MemoryRegion *ram;      /* the DRAM banks, bank n at n * 4 MB */

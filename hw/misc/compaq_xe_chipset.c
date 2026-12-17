@@ -242,6 +242,28 @@ static const MemoryRegionOps memctl_latch_high_ops = {
 
 /* On-board diskette and IDE controllers, switched by EISA config index 3 */
 
+static const uint16_t serial_bases[] = { 0x3F8, 0x2F8, 0x3E8, 0x2E8 };
+static const uint16_t parallel_bases[] = { 0x3BC, 0x378, 0x278 };
+
+/* Float the configured base of a disabled on-board serial/parallel port */
+static void update_port_off(MemoryRegion *mr, const uint8_t *cfg,
+                            const uint16_t *bases, size_t n)
+{
+    uint16_t base = cfg[0] | (cfg[1] << 8);
+    bool known = false;
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        known |= base == bases[i];
+    }
+    if (known && !(cfg[3] & COMPAQ_XE_PORT_ENABLE)) {
+        memory_region_set_address(mr, base);
+        memory_region_set_enabled(mr, true);
+    } else {
+        memory_region_set_enabled(mr, false);
+    }
+}
+
 static void update_periph(CompaqXeChipsetState *s)
 {
     const uint8_t *periph = s->cfg[COMPAQ_XE_CFG_PERIPH];
@@ -252,7 +274,11 @@ static void update_periph(CompaqXeChipsetState *s)
     for (i = 0; i < 2; i++) {
         memory_region_set_enabled(&s->fdc_off[i], !fdc_on);
         memory_region_set_enabled(&s->ide_off[i], !ide_on);
+        update_port_off(&s->serial_off[i], s->cfg[COMPAQ_XE_CFG_SERIAL0 + i],
+                        serial_bases, ARRAY_SIZE(serial_bases));
     }
+    update_port_off(&s->parallel_off, s->cfg[COMPAQ_XE_CFG_PARALLEL],
+                    parallel_bases, ARRAY_SIZE(parallel_bases));
 }
 
 static uint64_t periph_off_read(void *opaque, hwaddr offset, unsigned size)
@@ -677,6 +703,19 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
             memory_region_set_enabled(mr, false);
             memory_region_add_subregion_overlap(io, off[i].base, mr, 1);
         }
+        for (i = 0; i < 2; i++) {
+            memory_region_init_io(&s->serial_off[i], obj, &periph_off_ops, s,
+                                  i ? "compaq-xe-serial-b-off"
+                                    : "compaq-xe-serial-a-off", 8);
+            memory_region_set_enabled(&s->serial_off[i], false);
+            memory_region_add_subregion_overlap(io, serial_bases[i],
+                                                &s->serial_off[i], 1);
+        }
+        memory_region_init_io(&s->parallel_off, obj, &periph_off_ops, s,
+                              "compaq-xe-parallel-off", 3);
+        memory_region_set_enabled(&s->parallel_off, false);
+        memory_region_add_subregion_overlap(io, parallel_bases[1],
+                                            &s->parallel_off, 1);
     }
 
     if (!s->bios || !s->rtc || !s->ram) {
