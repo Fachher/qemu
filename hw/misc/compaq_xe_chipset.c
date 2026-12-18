@@ -80,9 +80,22 @@ static bool memctl_dram_addr(CompaqXeChipsetState *s, uint16_t entry,
 {
     unsigned nibble = (entry >> COMPAQ_XE_MEMCTL_BANK_SHIFT) &
                       COMPAQ_XE_MEMCTL_BANK_MASK;
-    unsigned bank = nibble ? 16 - nibble : 0;
+    /*
+     * Eight banks: nibble 0 is the first, then F, E, ... 9; lower nibbles
+     * wrap around. SIMM detection probes nibbles F-8 (40:108, 2 bits each)
+     * and POST maps at most eight banks. With all eight populated
+     * (4 x 8 MB) the real machine finds 4 MB at nibble 8 as well
+     * (40:108 = AAAA), so it aliases the first bank there. With fewer banks
+     * POST would map nibble 8 as a further bank, so it must read empty
+     * then (no measurement for that case).
+     */
+    unsigned bank = (16 - nibble) % COMPAQ_XE_DRAM_BANKS;
 
     if (entry & COMPAQ_XE_MEMCTL_UNMAPPED) {
+        return false;
+    }
+    if (nibble == 8 && memory_region_size(s->ram) <
+        (uint64_t)COMPAQ_XE_DRAM_BANKS * COMPAQ_XE_DRAM_BANK_SIZE) {
         return false;
     }
     *addr = (hwaddr)bank * COMPAQ_XE_DRAM_BANK_SIZE +
