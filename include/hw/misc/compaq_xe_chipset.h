@@ -169,6 +169,7 @@ struct CompaqXeChipsetState {
     MemoryRegion memctl_latch_low;      /* 0x00000-0xEFFFF */
     MemoryRegion memctl_latch_high;     /* 1 MB - 256 MB */
     MemoryRegion memctl_block[COMPAQ_XE_MEMCTL_MAPPABLE];
+    MemoryRegion memctl_open_bus;       /* unmapped blocks above 1 MB */
     uint16_t memctl_map[COMPAQ_XE_MEMCTL_ENTRIES];
     bool memctl_powered;    /* the table survives CPU resets */
 

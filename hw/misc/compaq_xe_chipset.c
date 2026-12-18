@@ -775,6 +775,18 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
                                     (hwaddr)i * COMPAQ_XE_MEMCTL_BLOCK_SIZE,
                                     &s->memctl_block[i]);
     }
+    /*
+     * Unmapped blocks float: a read returns the bus's last data, FFFF after
+     * the write of FFFF that mem_probe (F000:53B8) does before each
+     * probe. Reading 0 there would size the memory above 16 MB at 16 MB
+     * whatever is installed (201-Memory Error at the first missing block).
+     */
+    memory_region_init_io(&s->memctl_open_bus, obj, &periph_off_ops, s,
+                          "compaq-xe-memctl-open-bus",
+                          ((hwaddr)COMPAQ_XE_MEMCTL_MAPPABLE *
+                           COMPAQ_XE_MEMCTL_BLOCK_SIZE) - 0x100000);
+    memory_region_add_subregion_overlap(isa_address_space(isa), 0x100000,
+                                        &s->memctl_open_bus, -1);
 
     if (!shadow_init(s, isa_address_space(isa), errp)) {
         return;
