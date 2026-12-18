@@ -22,6 +22,7 @@ typedef struct KBDState {
     uint8_t mode;
     uint8_t outport;
     uint8_t inport;
+    uint8_t ram[32];   /* controller RAM, byte 0 = mode (kept in 'mode') */
     uint32_t migration_flags;
     uint32_t obsrc;
     bool outport_present;

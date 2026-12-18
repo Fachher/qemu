@@ -45,6 +45,11 @@
 #define KBD_CCMD_READ_MODE         0x20
 /* Write mode bits */
 #define KBD_CCMD_WRITE_MODE        0x60
+/* 8042 RAM bytes 1-1Fh: read with 21h-3Fh, write with 61h-7Fh */
+#define KBD_CCMD_READ_RAM          0x21
+#define KBD_CCMD_READ_RAM_END      0x3F
+#define KBD_CCMD_WRITE_RAM         0x61
+#define KBD_CCMD_WRITE_RAM_END     0x7F
 /* Get controller version */
 #define KBD_CCMD_GET_VERSION       0xA1
 /* Disable mouse interface */
@@ -389,6 +394,12 @@ static void kbd_write_command(void *opaque, hwaddr addr,
     case KBD_CCMD_NO_OP:
         /* ignore that */
         break;
+    case KBD_CCMD_READ_RAM ... KBD_CCMD_READ_RAM_END:
+        kbd_queue(s, s->ram[val & 0x1f], 0);
+        break;
+    case KBD_CCMD_WRITE_RAM ... KBD_CCMD_WRITE_RAM_END:
+        s->write_cmd = val;
+        break;
     default:
         qemu_log_mask(LOG_GUEST_ERROR,
                       "unsupported keyboard cmd=0x%02" PRIx64 "\n", val);
@@ -463,6 +474,9 @@ static void kbd_write_data(void *opaque, hwaddr addr,
         /* sending data to the mouse reenables PS/2 communication */
         s->mode &= ~KBD_MODE_DISABLE_MOUSE;
         kbd_safe_update_irq(s);
+        break;
+    case KBD_CCMD_WRITE_RAM ... KBD_CCMD_WRITE_RAM_END:
+        s->ram[s->write_cmd & 0x1f] = val;
         break;
     default:
         break;
