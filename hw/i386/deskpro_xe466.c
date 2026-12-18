@@ -27,8 +27,12 @@
 static GlobalProperty deskpro_xe466_props[] = {
     /* DRAM refresh bit of port 0x61 is polled with timeouts */
     { "isa-pcspk", "timed-refresh", "on" },
-    /* KBC input port P1: bit 4 = on-board video enabled (to be verified) */
-    { "i8042", "inport", "0x90" },
+    /*
+     * KBC input port P1 as measured on the real machine without add-in VGA:
+     * bit 4 = on-board video enabled, bit 6 = flash write enable (switch 6),
+     * bit 2 = F1 in the POST configuration-update box saves (E000:9BFA)
+     */
+    { "i8042", "inport", "0xdf" },
 };
 
 static const int ide_iobase[MAX_IDE_BUS] = { 0x1f0, 0x170 };
