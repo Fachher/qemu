@@ -60,7 +60,9 @@ struct PCSpkState {
     unsigned int play_pos;
     uint8_t data_on;
     uint8_t dummy_refresh_clock;
+    uint8_t check_disable;      /* port 0x61 bits 2-3, read back */
     bool timed_refresh;
+    bool parity_error;
 };
 
 static const char *s_spk = "pcspk";
@@ -151,8 +153,16 @@ static uint64_t pcspk_io_read(void *opaque, hwaddr addr,
         s->dummy_refresh_clock ^= (1 << 4);
     }
 
-    val = ch.gate | (s->data_on << 1) | s->dummy_refresh_clock |
-       (ch.out << 5);
+    val = ch.gate | (s->data_on << 1) | s->check_disable |
+       s->dummy_refresh_clock | (ch.out << 5);
+
+    /*
+     * RAM without parity bits: once the parity check is enabled (bit 2
+     * written 0) the first memory read sets the parity error latch (bit 7).
+     */
+    if (s->parity_error && !(s->check_disable & 0x04)) {
+        val |= 0x80;
+    }
 
     trace_pcspk_io_read(s->iobase, val);
 
@@ -168,6 +178,7 @@ static void pcspk_io_write(void *opaque, hwaddr addr, uint64_t val,
     trace_pcspk_io_write(s->iobase, val);
 
     s->data_on = (val >> 1) & 1;
+    s->check_disable = val & 0x0c;
     pit_set_gate(s->pit, 2, gate);
     if (s->voice) {
         if (gate) /* restart */
@@ -212,11 +223,12 @@ static void pcspk_realizefn(DeviceState *dev, Error **errp)
 
 static const VMStateDescription vmstate_spk = {
     .name = "pcspk",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(data_on, PCSpkState),
         VMSTATE_UINT8(dummy_refresh_clock, PCSpkState),
+        VMSTATE_UINT8_V(check_disable, PCSpkState, 2),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -225,6 +237,8 @@ static const Property pcspk_properties[] = {
     DEFINE_AUDIO_PROPERTIES(PCSpkState, audio_be),
     DEFINE_PROP_UINT32("iobase", PCSpkState, iobase,  0x61),
     DEFINE_PROP_BOOL("timed-refresh", PCSpkState, timed_refresh, false),
+    /* emulate RAM without parity bits (port 0x61 bit 7) */
+    DEFINE_PROP_BOOL("parity-error", PCSpkState, parity_error, false),
     DEFINE_PROP_LINK("pit", PCSpkState, pit, TYPE_PIT_COMMON, PITCommonState *),
 };
 
