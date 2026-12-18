@@ -23,6 +23,9 @@
 #define QVISION_VGA_BASE    0x3B0
 #define QVISION_VGA_SIZE    0x30
 #define QVISION_GR_STD_REGS 9
+#define QVISION_IS0_SENSE   0x10
+/* 6-bit DAC level the sense comparator trips at on a terminated output */
+#define QVISION_SENSE_LEVEL 0x20
 
 OBJECT_DECLARE_SIMPLE_TYPE(CompaqQVisionState, COMPAQ_QVISION)
 
@@ -40,6 +43,26 @@ static bool qvision_gr_is_ext(CompaqQVisionState *s)
     return s->gr_index >= QVISION_GR_STD_REGS;
 }
 
+/*
+ * Input status 0 bit 4 (switch sense) with a colour monitor attached: set
+ * while every output of the colour being shown (DAC entry 0 during the
+ * BIOS test) stays below the comparator level. The video POST
+ * (detect_monitor, E000:74A3) loads 05h, 0Fh, 12h and 32h per channel and
+ * expects set, set, set, clear for a terminated channel; QEMU's 0 made it
+ * report a monochrome monitor (INT 10h AX=1A00h: BL=07h).
+ */
+static uint8_t qvision_monitor_sense(CompaqQVisionState *s)
+{
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        if (s->vga.palette[i] >= QVISION_SENSE_LEVEL) {
+            return 0;
+        }
+    }
+    return QVISION_IS0_SENSE;
+}
+
 static uint64_t qvision_io_read(void *opaque, hwaddr offset, unsigned size)
 {
     CompaqQVisionState *s = opaque;
@@ -54,6 +77,9 @@ static uint64_t qvision_io_read(void *opaque, hwaddr offset, unsigned size)
             return s->gr_ext[s->gr_index];
         }
         break;
+    case VGA_MIS_W:     /* read: input status 0 */
+        return (vga_ioport_read(&s->vga, port) & ~QVISION_IS0_SENSE) |
+               qvision_monitor_sense(s);
     }
     return vga_ioport_read(&s->vga, port);
 }
