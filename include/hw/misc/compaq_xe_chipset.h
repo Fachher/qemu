@@ -136,35 +136,41 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
  * Known from the ROM: the bits of 0xCD4/0xCD5 and what the handler does for
  * each, the timer values, that 0xC4D bit 0 = 1 marks "no SMM" (the real
  * machine reads 00h, NVDUMP).
- * Inferred: 0xC58/0xC5C are the IRQs that count as activity for the timers
- * 0xC5B/0xC5F (default 1002h = keyboard and mouse; bit 1 is off while the
- * KBC sends its lock byte), 0xC5A/0xC5E further sources (bit 2 diskette,
- * bit 3 IDE, bits 4/6 common to both timers, one of them the joystick port
- * that the ROM reads to reload the timers); 0xC4D bit 0 masks the SMI.
- * Assumed, no evidence for the exact values: the countdown period, the delay
- * between "display off" and "CRTC off", 0xC5B bit 4 (only set by the APM
- * standby request) = the next activity ends the standby.
+ * Measured (PMTEST, 2026-12-23): 0xC58/0xC5C bit 1 = IRQ 1, bit 0 is not
+ * IRQ 0; 0xC5A/0xC5E bit 1 = port 378h, bit 2 = 3F4h, bit 3 = 1F7h, bit 6 =
+ * 201h; 0xC5F counts minutes, 0xC5B 5 minutes. 0xC4D bit 5 and 0xC5B bit 4
+ * read as 0. Activity does not end a standby requested by software before the
+ * display timer has run out, with or without 0xC5B bit 4, whose meaning is
+ * unknown. The countdown takes 0.5 ms per count and its value is latched when
+ * it is enabled. "CRTC off" does not come within 6 minutes after "display off".
+ * Inferred: the other bits of 0xC58/0xC5C are IRQs too (default 1002h =
+ * keyboard and mouse); 0xC4D bit 0 masks the SMI.
+ * Assumed: "CRTC off" comes 10 minutes after "display off".
+ * Not modelled: 0xC5A/0xC5E bits 1 and 4; bits 2 and 3 take the interrupt that
+ * ends an access instead of the access.
  */
 #define COMPAQ_XE_REG_PM_CTRL       0xC4D
 #define COMPAQ_XE_PM_NO_SMM         0x01
+#define COMPAQ_XE_PM_LED            0x20    /* reads as 0 */
 #define COMPAQ_XE_REG_PM_SYS        0xC58   /* IRQ mask, sources, timer */
 #define COMPAQ_XE_REG_PM_DISP       0xC5C
 #define COMPAQ_XE_PM_SOURCES        2       /* offsets in each group */
 #define COMPAQ_XE_PM_TIMER          3
 #define COMPAQ_XE_PM_SRC_FDC        0x04
 #define COMPAQ_XE_PM_SRC_IDE        0x08
-#define COMPAQ_XE_PM_SRC_COMMON     0x50
+#define COMPAQ_XE_PM_SRC_JOYSTICK   0x40
 #define COMPAQ_XE_PM_SYS_TIME       0x0F    /* 5 minute units */
-#define COMPAQ_XE_PM_SYS_STANDBY    0x10
+#define COMPAQ_XE_PM_SYS_STANDBY    0x10    /* reads as 0 */
 #define COMPAQ_XE_PM_DISP_TIME      0x3F    /* minutes */
 #define COMPAQ_XE_PM_DISP_CRTC_OFF  0xC0
+#define COMPAQ_XE_PM_CRTC_OFF_DELAY 10      /* minutes, assumed */
 
 #define COMPAQ_XE_REG_SMI_STATUS    0xCD4
 #define COMPAQ_XE_SMI_COUNT_MASK    0x1F
 #define COMPAQ_XE_SMI_COUNTDOWN     0x20
 #define COMPAQ_XE_SMI_COUNT_ENABLE  0x40
 #define COMPAQ_XE_SMI_REQUEST       0x80
-#define COMPAQ_XE_SMI_COUNT_MS      1       /* per count, assumed */
+#define COMPAQ_XE_SMI_COUNT_US      500     /* per count, measured */
 #define COMPAQ_XE_REG_SMI_EVENTS    0xCD5
 #define COMPAQ_XE_SMI_EV_DISPLAY_ON     0x02
 #define COMPAQ_XE_SMI_EV_DISPLAY_OFF    0x04
@@ -248,6 +254,7 @@ struct CompaqXeChipsetState {
     MemoryRegion smram_root;    /* what the CPU sees on top in SMM */
     MemoryRegion smram;
     QEMUTimer *smi_countdown_timer;
+    int64_t smi_countdown_due;              /* microseconds */
     QEMUTimer *pm_sys_timer;
     QEMUTimer *pm_disp_timer;
     uint32_t pm_minute_ms;

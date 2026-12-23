@@ -332,7 +332,7 @@ static void pm_disp_timeout(void *opaque)
     }
     s->pm_disp_expired = true;
     if (value & COMPAQ_XE_PM_DISP_CRTC_OFF) {
-        pm_timer_start(s, s->pm_disp_timer, value & COMPAQ_XE_PM_DISP_TIME);
+        pm_timer_start(s, s->pm_disp_timer, COMPAQ_XE_PM_CRTC_OFF_DELAY);
     }
     pm_event(s, COMPAQ_XE_SMI_EV_DISPLAY_OFF);
 }
@@ -349,8 +349,6 @@ static bool pm_counts(CompaqXeChipsetState *s, unsigned group, uint16_t irqs,
 static void pm_activity(CompaqXeChipsetState *s, uint16_t irqs,
                         uint8_t sources)
 {
-    bool standby = *board_reg(s, COMPAQ_XE_REG_PM_SYS + COMPAQ_XE_PM_TIMER) &
-                   COMPAQ_XE_PM_SYS_STANDBY;
     uint8_t event = 0;
 
     if (pm_counts(s, COMPAQ_XE_REG_PM_SYS, irqs, sources)) {
@@ -360,7 +358,7 @@ static void pm_activity(CompaqXeChipsetState *s, uint16_t irqs,
         pm_sys_start(s);
     }
     if (pm_counts(s, COMPAQ_XE_REG_PM_DISP, irqs, sources)) {
-        if (s->pm_disp_expired || standby) {
+        if (s->pm_disp_expired) {
             event |= COMPAQ_XE_SMI_EV_DISPLAY_ON;
         }
         pm_disp_start(s);
@@ -386,7 +384,7 @@ static void pm_irq(void *opaque, int n, int level)
 
 static uint64_t joystick_read(void *opaque, hwaddr offset, unsigned size)
 {
-    pm_activity(opaque, 0, COMPAQ_XE_PM_SRC_COMMON);
+    pm_activity(opaque, 0, COMPAQ_XE_PM_SRC_JOYSTICK);
     return 0xFF;
 }
 
@@ -395,15 +393,14 @@ static void joystick_write(void *opaque, hwaddr offset, uint64_t value,
 {
 }
 
-static void smi_countdown_start(CompaqXeChipsetState *s)
+static void smi_countdown_start(CompaqXeChipsetState *s, int64_t now_us)
 {
     uint8_t status = *board_reg(s, COMPAQ_XE_REG_SMI_STATUS);
     unsigned count = status & COMPAQ_XE_SMI_COUNT_MASK;
 
     if ((status & COMPAQ_XE_SMI_COUNT_ENABLE) && count) {
-        timer_mod(s->smi_countdown_timer,
-                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
-                  count * COMPAQ_XE_SMI_COUNT_MS);
+        s->smi_countdown_due = now_us + count * COMPAQ_XE_SMI_COUNT_US;
+        timer_mod(s->smi_countdown_timer, s->smi_countdown_due);
     } else {
         timer_del(s->smi_countdown_timer);
     }
@@ -414,7 +411,8 @@ static void smi_countdown_timeout(void *opaque)
     CompaqXeChipsetState *s = opaque;
 
     *board_reg(s, COMPAQ_XE_REG_SMI_STATUS) |= COMPAQ_XE_SMI_COUNTDOWN;
-    smi_countdown_start(s);
+    /* from the due time, so that late callbacks do not add up */
+    smi_countdown_start(s, s->smi_countdown_due);
     update_smi(s);
 }
 
@@ -499,6 +497,10 @@ static uint64_t board_read(void *opaque, hwaddr offset, unsigned size)
 
     if (port == COMPAQ_XE_REG_MEMCTL_CTL) {
         value |= COMPAQ_XE_MEMCTL_CTL_ONES;
+    } else if (port == COMPAQ_XE_REG_PM_CTRL) {
+        value &= ~COMPAQ_XE_PM_LED;
+    } else if (port == COMPAQ_XE_REG_PM_SYS + COMPAQ_XE_PM_TIMER) {
+        value &= ~COMPAQ_XE_PM_SYS_STANDBY;
     } else if (port == COMPAQ_XE_REG_BOARD_ID) {
         value = s->board_id;
     } else if (port >= COMPAQ_XE_REG_EISA_ID &&
@@ -516,6 +518,14 @@ static void board_write(void *opaque, hwaddr offset, uint64_t value,
     uint8_t old = s->board[offset];
 
     trace_compaq_xe_board_write(COMPAQ_XE_BOARD_BASE + offset, value);
+    if (COMPAQ_XE_BOARD_BASE + offset == COMPAQ_XE_REG_SMI_STATUS) {
+        /* the count is latched when the countdown is enabled */
+        if ((old & COMPAQ_XE_SMI_COUNT_ENABLE) ||
+            !(value & COMPAQ_XE_SMI_COUNT_ENABLE)) {
+            value = (value & ~COMPAQ_XE_SMI_COUNT_MASK) |
+                    (old & COMPAQ_XE_SMI_COUNT_MASK);
+        }
+    }
     *cfg_reg(s, offset) = value;
     update_periph(s);
 
@@ -536,7 +546,7 @@ static void board_write(void *opaque, hwaddr offset, uint64_t value,
         /* the handler rewrites the register, the period keeps running */
         if ((old ^ value) & (COMPAQ_XE_SMI_COUNT_ENABLE |
                              COMPAQ_XE_SMI_COUNT_MASK)) {
-            smi_countdown_start(s);
+            smi_countdown_start(s, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
         }
         update_smi(s);
         break;
@@ -900,7 +910,7 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
     qdev_init_gpio_in_named(dev, pm_irq, "irq-in", COMPAQ_XE_IRQS);
     qdev_init_gpio_out_named(dev, s->irq_out, "irq-out", COMPAQ_XE_IRQS);
     qdev_init_gpio_out_named(dev, &s->smi, "smi", 1);
-    s->smi_countdown_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+    s->smi_countdown_timer = timer_new_us(QEMU_CLOCK_VIRTUAL,
                                           smi_countdown_timeout, s);
     s->pm_sys_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, pm_sys_timeout, s);
     s->pm_disp_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, pm_disp_timeout, s);
@@ -1024,8 +1034,8 @@ static int compaq_xe_chipset_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_compaq_xe_chipset = {
     .name = TYPE_COMPAQ_XE_CHIPSET,
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(bank, CompaqXeChipsetState),
         VMSTATE_UINT8_ARRAY(paged, CompaqXeChipsetState,
@@ -1043,6 +1053,7 @@ static const VMStateDescription vmstate_compaq_xe_chipset = {
                               COMPAQ_XE_CFG_INDEXES, 4),
         VMSTATE_UINT16(irq_level, CompaqXeChipsetState),
         VMSTATE_TIMER_PTR(smi_countdown_timer, CompaqXeChipsetState),
+        VMSTATE_INT64(smi_countdown_due, CompaqXeChipsetState),
         VMSTATE_TIMER_PTR(pm_sys_timer, CompaqXeChipsetState),
         VMSTATE_TIMER_PTR(pm_disp_timer, CompaqXeChipsetState),
         VMSTATE_BOOL(pm_sys_expired, CompaqXeChipsetState),
