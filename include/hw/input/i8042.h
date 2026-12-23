@@ -16,6 +16,16 @@
 #define I8042_KBD_IRQ      0
 #define I8042_MOUSE_IRQ    1
 
+#define KBD_PASSWORD_INSTALLED     0xFA
+#define KBD_PASSWORD_NONE          0xF1
+#define KBD_PASSWORD_MAX           16
+
+/* controller RAM used by the password security (IBM PS/2) */
+#define KBD_RAM_LOCK_BYTE          0x13    /* sent when locked, 0 = none */
+#define KBD_RAM_UNLOCK_BYTE        0x14    /* sent when the password matched */
+#define KBD_RAM_IGNORE1            0x16    /* scan codes to ignore */
+#define KBD_RAM_IGNORE2            0x17
+
 typedef struct KBDState {
     uint8_t write_cmd; /* if non zero, write data to port 60 is expected */
     uint8_t status;
@@ -23,6 +33,12 @@ typedef struct KBDState {
     uint8_t outport;
     uint8_t inport;
     uint8_t ram[32];   /* controller RAM, byte 0 = mode (kept in 'mode') */
+    uint8_t password[KBD_PASSWORD_MAX];
+    uint8_t password_len;
+    uint8_t password_pos;
+    bool password_loaded;
+    bool locked;
+    bool lock_busy;
     uint32_t migration_flags;
     uint32_t obsrc;
     bool outport_present;

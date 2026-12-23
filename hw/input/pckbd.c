@@ -52,6 +52,12 @@
 #define KBD_CCMD_WRITE_RAM_END     0x7F
 /* Get controller version */
 #define KBD_CCMD_GET_VERSION       0xA1
+/* Is a password loaded? */
+#define KBD_CCMD_PASSWORD_TEST     0xA4
+/* Load the password: scan codes, ends with 0 */
+#define KBD_CCMD_PASSWORD_LOAD     0xA5
+/* Lock the keyboard until the password is typed */
+#define KBD_CCMD_PASSWORD_ENABLE   0xA6
 /* Disable mouse interface */
 #define KBD_CCMD_MOUSE_DISABLE     0xA7
 /* Enable mouse interface */
@@ -240,10 +246,53 @@ static void kbd_safe_update_irq(KBDState *s)
     }
 }
 
+static void kbd_queue(KBDState *s, int b, int aux);
+
+/* While locked, scan codes are only compared with the password */
+static void kbd_locked_input(KBDState *s)
+{
+    while (s->locked && !ps2_queue_empty(PS2_DEVICE(&s->ps2kbd))) {
+        uint8_t code = ps2_read_data(PS2_DEVICE(&s->ps2kbd));
+
+        if ((code & 0x80) || code == s->ram[KBD_RAM_IGNORE1] ||
+            code == s->ram[KBD_RAM_IGNORE2]) {
+            continue;
+        }
+        if (code != s->password[s->password_pos]) {
+            s->password_pos = 0;
+        }
+        if (code == s->password[s->password_pos]) {
+            s->password_pos++;
+        }
+        if (s->password_pos == s->password_len) {
+            s->locked = false;
+            if (s->ram[KBD_RAM_UNLOCK_BYTE]) {
+                kbd_queue(s, s->ram[KBD_RAM_UNLOCK_BYTE], 0);
+            }
+        }
+    }
+}
+
 static void kbd_update_kbd_irq(void *opaque, int level)
 {
     KBDState *s = opaque;
 
+    if (s->locked) {
+        /* reading the queue calls back here */
+        if (level && !s->lock_busy) {
+            s->lock_busy = true;
+            kbd_locked_input(s);
+            s->lock_busy = false;
+        }
+        if (s->locked || s->lock_busy) {
+            return;
+        }
+        /* deliver what was typed or moved after the password */
+        if (!ps2_queue_empty(PS2_DEVICE(&s->ps2mouse))) {
+            s->pending |= KBD_PENDING_AUX;
+        }
+        level = !ps2_queue_empty(PS2_DEVICE(&s->ps2kbd));
+    }
     if (level) {
         s->pending |= KBD_PENDING_KBD;
     } else {
@@ -256,6 +305,9 @@ static void kbd_update_aux_irq(void *opaque, int level)
 {
     KBDState *s = opaque;
 
+    if (s->locked) {
+        return;
+    }
     if (level) {
         s->pending |= KBD_PENDING_AUX;
     } else {
@@ -349,6 +401,24 @@ static void kbd_write_command(void *opaque, hwaddr addr,
     case KBD_CCMD_WRITE_MOUSE:
     case KBD_CCMD_WRITE_OUTPORT:
         s->write_cmd = val;
+        break;
+    case KBD_CCMD_PASSWORD_TEST:
+        kbd_queue(s, s->password_loaded ? KBD_PASSWORD_INSTALLED :
+                                          KBD_PASSWORD_NONE, 0);
+        break;
+    case KBD_CCMD_PASSWORD_LOAD:
+        s->password_loaded = false;
+        s->password_len = 0;
+        s->write_cmd = val;
+        break;
+    case KBD_CCMD_PASSWORD_ENABLE:
+        if (s->password_loaded && !s->locked) {
+            s->locked = true;
+            s->password_pos = 0;
+            if (s->ram[KBD_RAM_LOCK_BYTE]) {
+                kbd_queue(s, s->ram[KBD_RAM_LOCK_BYTE], 0);
+            }
+        }
         break;
     case KBD_CCMD_MOUSE_DISABLE:
         s->mode |= KBD_MODE_DISABLE_MOUSE;
@@ -478,6 +548,15 @@ static void kbd_write_data(void *opaque, hwaddr addr,
     case KBD_CCMD_WRITE_RAM ... KBD_CCMD_WRITE_RAM_END:
         s->ram[s->write_cmd & 0x1f] = val;
         break;
+    case KBD_CCMD_PASSWORD_LOAD:
+        if (val) {
+            if (s->password_len < KBD_PASSWORD_MAX) {
+                s->password[s->password_len++] = val;
+            }
+            return;     /* more to come */
+        }
+        s->password_loaded = s->password_len > 0;
+        break;
     default:
         break;
     }
@@ -492,6 +571,9 @@ static void kbd_reset(void *opaque)
     s->status = KBD_STAT_CMD | KBD_STAT_UNLOCKED;
     s->outport = KBD_OUT_RESET | KBD_OUT_A20 | KBD_OUT_ONES;
     s->pending = 0;
+    s->password_loaded = false;
+    s->password_len = 0;
+    s->locked = false;
     kbd_deassert_irq(s);
     if (s->throttle_timer) {
         timer_del(s->throttle_timer);
@@ -575,6 +657,29 @@ static const VMStateDescription vmstate_kbd_extended_state = {
     }
 };
 
+static bool kbd_password_needed(void *opaque)
+{
+    KBDState *s = opaque;
+
+    return s->password_len || s->locked;
+}
+
+static const VMStateDescription vmstate_kbd_password = {
+    .name = "pckbd/password",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = kbd_password_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(ram, KBDState, 32),
+        VMSTATE_UINT8_ARRAY(password, KBDState, KBD_PASSWORD_MAX),
+        VMSTATE_UINT8(password_len, KBDState),
+        VMSTATE_UINT8(password_pos, KBDState),
+        VMSTATE_BOOL(password_loaded, KBDState),
+        VMSTATE_BOOL(locked, KBDState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static int kbd_pre_save(void *opaque)
 {
     KBDState *s = opaque;
@@ -643,6 +748,7 @@ static const VMStateDescription vmstate_kbd = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_kbd_outport,
         &vmstate_kbd_extended_state,
+        &vmstate_kbd_password,
         NULL
     }
 };
