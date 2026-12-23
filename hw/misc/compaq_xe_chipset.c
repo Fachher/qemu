@@ -16,6 +16,9 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "qemu/timer.h"
+#include "qemu/units.h"
+#include "hw/core/boards.h"
+#include "hw/core/irq.h"
 #include "qemu/error-report.h"
 #include "system/block-backend.h"
 #include "migration/vmstate.h"
@@ -253,6 +256,168 @@ static const MemoryRegionOps memctl_latch_high_ops = {
     .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 
+/* Power management: idle timers, activity detection, SMI */
+
+static uint8_t *board_reg(CompaqXeChipsetState *s, unsigned port)
+{
+    return &s->board[port - COMPAQ_XE_BOARD_BASE];
+}
+
+/* An SMI stays requested until the handler has cleared every status bit */
+static void update_smi(CompaqXeChipsetState *s)
+{
+    uint8_t status = *board_reg(s, COMPAQ_XE_REG_SMI_STATUS) &
+                     (COMPAQ_XE_SMI_REQUEST | COMPAQ_XE_SMI_COUNTDOWN);
+    uint8_t events = *board_reg(s, COMPAQ_XE_REG_SMI_EVENTS);
+    bool masked = *board_reg(s, COMPAQ_XE_REG_PM_CTRL) & COMPAQ_XE_PM_NO_SMM;
+
+    if (s->smm && (status || events) && !masked) {
+        trace_compaq_xe_smi(status, events);
+        qemu_irq_raise(s->smi);
+    } else {
+        qemu_irq_lower(s->smi);
+    }
+}
+
+static void pm_event(CompaqXeChipsetState *s, uint8_t event)
+{
+    trace_compaq_xe_pm_event(event);
+    *board_reg(s, COMPAQ_XE_REG_SMI_EVENTS) |= event;
+    update_smi(s);
+}
+
+static void pm_timer_start(CompaqXeChipsetState *s, QEMUTimer *timer,
+                           unsigned minutes)
+{
+    if (minutes) {
+        timer_mod(timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)minutes * s->pm_minute_ms);
+    } else {
+        timer_del(timer);
+    }
+}
+
+static void pm_sys_start(CompaqXeChipsetState *s)
+{
+    uint8_t value = *board_reg(s, COMPAQ_XE_REG_PM_SYS + COMPAQ_XE_PM_TIMER);
+
+    s->pm_sys_expired = false;
+    pm_timer_start(s, s->pm_sys_timer, (value & COMPAQ_XE_PM_SYS_TIME) * 5);
+}
+
+static void pm_disp_start(CompaqXeChipsetState *s)
+{
+    uint8_t value = *board_reg(s, COMPAQ_XE_REG_PM_DISP + COMPAQ_XE_PM_TIMER);
+
+    s->pm_disp_expired = false;
+    pm_timer_start(s, s->pm_disp_timer, value & COMPAQ_XE_PM_DISP_TIME);
+}
+
+static void pm_sys_timeout(void *opaque)
+{
+    CompaqXeChipsetState *s = opaque;
+
+    s->pm_sys_expired = true;
+    pm_event(s, COMPAQ_XE_SMI_EV_IDE_STANDBY);
+}
+
+static void pm_disp_timeout(void *opaque)
+{
+    CompaqXeChipsetState *s = opaque;
+    uint8_t value = *board_reg(s, COMPAQ_XE_REG_PM_DISP + COMPAQ_XE_PM_TIMER);
+
+    if (s->pm_disp_expired) {
+        pm_event(s, COMPAQ_XE_SMI_EV_CRTC_OFF);
+        return;
+    }
+    s->pm_disp_expired = true;
+    if (value & COMPAQ_XE_PM_DISP_CRTC_OFF) {
+        pm_timer_start(s, s->pm_disp_timer, value & COMPAQ_XE_PM_DISP_TIME);
+    }
+    pm_event(s, COMPAQ_XE_SMI_EV_DISPLAY_OFF);
+}
+
+static bool pm_counts(CompaqXeChipsetState *s, unsigned group, uint16_t irqs,
+                      uint8_t sources)
+{
+    uint16_t irq_mask = lduw_le_p(board_reg(s, group));
+
+    return (irq_mask & irqs) ||
+           (*board_reg(s, group + COMPAQ_XE_PM_SOURCES) & sources);
+}
+
+static void pm_activity(CompaqXeChipsetState *s, uint16_t irqs,
+                        uint8_t sources)
+{
+    bool standby = *board_reg(s, COMPAQ_XE_REG_PM_SYS + COMPAQ_XE_PM_TIMER) &
+                   COMPAQ_XE_PM_SYS_STANDBY;
+    uint8_t event = 0;
+
+    if (pm_counts(s, COMPAQ_XE_REG_PM_SYS, irqs, sources)) {
+        if (s->pm_sys_expired) {
+            event |= COMPAQ_XE_SMI_EV_IDLE_TIMERS;
+        }
+        pm_sys_start(s);
+    }
+    if (pm_counts(s, COMPAQ_XE_REG_PM_DISP, irqs, sources)) {
+        if (s->pm_disp_expired || standby) {
+            event |= COMPAQ_XE_SMI_EV_DISPLAY_ON;
+        }
+        pm_disp_start(s);
+    }
+    if (event) {
+        pm_event(s, event);
+    }
+}
+
+/* Diskette and IDE accesses are detected by the interrupt that ends them */
+static void pm_irq(void *opaque, int n, int level)
+{
+    CompaqXeChipsetState *s = opaque;
+    uint16_t bit = 1 << n;
+
+    if (level && !(s->irq_level & bit)) {
+        pm_activity(s, bit, n == COMPAQ_XE_IRQ_FDC ? COMPAQ_XE_PM_SRC_FDC :
+                            n == COMPAQ_XE_IRQ_IDE ? COMPAQ_XE_PM_SRC_IDE : 0);
+    }
+    s->irq_level = level ? s->irq_level | bit : s->irq_level & ~bit;
+    qemu_set_irq(s->irq_out[n], level);
+}
+
+static uint64_t joystick_read(void *opaque, hwaddr offset, unsigned size)
+{
+    pm_activity(opaque, 0, COMPAQ_XE_PM_SRC_COMMON);
+    return 0xFF;
+}
+
+static void joystick_write(void *opaque, hwaddr offset, uint64_t value,
+                           unsigned size)
+{
+}
+
+static void smi_countdown_start(CompaqXeChipsetState *s)
+{
+    uint8_t status = *board_reg(s, COMPAQ_XE_REG_SMI_STATUS);
+    unsigned count = status & COMPAQ_XE_SMI_COUNT_MASK;
+
+    if ((status & COMPAQ_XE_SMI_COUNT_ENABLE) && count) {
+        timer_mod(s->smi_countdown_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+                  count * COMPAQ_XE_SMI_COUNT_MS);
+    } else {
+        timer_del(s->smi_countdown_timer);
+    }
+}
+
+static void smi_countdown_timeout(void *opaque)
+{
+    CompaqXeChipsetState *s = opaque;
+
+    *board_reg(s, COMPAQ_XE_REG_SMI_STATUS) |= COMPAQ_XE_SMI_COUNTDOWN;
+    smi_countdown_start(s);
+    update_smi(s);
+}
+
 /* On-board diskette and IDE controllers, switched by EISA config index 3 */
 
 static const uint16_t serial_bases[] = { 0x3F8, 0x2F8, 0x3E8, 0x2E8 };
@@ -348,6 +513,7 @@ static void board_write(void *opaque, hwaddr offset, uint64_t value,
                         unsigned size)
 {
     CompaqXeChipsetState *s = opaque;
+    uint8_t old = s->board[offset];
 
     trace_compaq_xe_board_write(COMPAQ_XE_BOARD_BASE + offset, value);
     *cfg_reg(s, offset) = value;
@@ -359,6 +525,24 @@ static void board_write(void *opaque, hwaddr offset, uint64_t value,
         break;
     case COMPAQ_XE_REG_MEMCTL_CTL:
         update_memctl(s);
+        break;
+    case COMPAQ_XE_REG_PM_SYS + COMPAQ_XE_PM_TIMER:
+        pm_sys_start(s);
+        break;
+    case COMPAQ_XE_REG_PM_DISP + COMPAQ_XE_PM_TIMER:
+        pm_disp_start(s);
+        break;
+    case COMPAQ_XE_REG_SMI_STATUS:
+        /* the handler rewrites the register, the period keeps running */
+        if ((old ^ value) & (COMPAQ_XE_SMI_COUNT_ENABLE |
+                             COMPAQ_XE_SMI_COUNT_MASK)) {
+            smi_countdown_start(s);
+        }
+        update_smi(s);
+        break;
+    case COMPAQ_XE_REG_PM_CTRL:
+    case COMPAQ_XE_REG_SMI_EVENTS:
+        update_smi(s);
         break;
     }
 }
@@ -451,6 +635,10 @@ static void update_shadow(CompaqXeChipsetState *s)
     int i;
 
     memory_region_transaction_begin();
+    if (mapped) {
+        memory_region_set_alias_offset(&s->smram, dram);
+    }
+    memory_region_set_enabled(&s->smram, mapped);
     for (i = 0; i < COMPAQ_XE_SHADOW_SEGS; i++) {
         CompaqXeShadowSeg *seg = &s->shadow[i];
         bool off = i == 0 && (reloc & COMPAQ_XE_RELOC_E000_OFF);
@@ -638,6 +826,7 @@ BYTE_IO_OPS(board);
 BYTE_IO_OPS(window);
 BYTE_IO_OPS(post);
 BYTE_IO_OPS(nmi);
+BYTE_IO_OPS(joystick);
 
 static void compaq_xe_chipset_reset(DeviceState *dev)
 {
@@ -654,6 +843,12 @@ static void compaq_xe_chipset_reset(DeviceState *dev)
         COMPAQ_XE_RELOC_READ_ROM | COMPAQ_XE_RELOC_E000_OFF;
     memset(s->post, 0, sizeof(s->post));
     s->nmi_ctl = 0;
+    s->irq_level = 0;
+    s->pm_sys_expired = false;
+    s->pm_disp_expired = false;
+    timer_del(s->smi_countdown_timer);
+    timer_del(s->pm_sys_timer);
+    timer_del(s->pm_disp_timer);
     /* the translation table is not cleared by the CPU resets POST performs */
     if (!s->memctl_powered) {
         memctl_power_on(s);
@@ -698,6 +893,17 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
     isa_register_ioport(isa, &s->window_io, COMPAQ_XE_WINDOW_BASE);
     isa_register_ioport(isa, &s->post_io, COMPAQ_XE_POST_BASE);
     isa_register_ioport(isa, &s->nmi_io, COMPAQ_XE_NMI_BASE);
+
+    memory_region_init_io(&s->joystick_io, obj, &joystick_ops, s,
+                          "compaq-xe-joystick", 1);
+    isa_register_ioport(isa, &s->joystick_io, COMPAQ_XE_JOYSTICK);
+    qdev_init_gpio_in_named(dev, pm_irq, "irq-in", COMPAQ_XE_IRQS);
+    qdev_init_gpio_out_named(dev, s->irq_out, "irq-out", COMPAQ_XE_IRQS);
+    qdev_init_gpio_out_named(dev, &s->smi, "smi", 1);
+    s->smi_countdown_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                          smi_countdown_timeout, s);
+    s->pm_sys_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, pm_sys_timeout, s);
+    s->pm_disp_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, pm_disp_timeout, s);
 
     {
         static const struct {
@@ -792,6 +998,17 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    memory_region_init(&s->smram_root, obj, "compaq-xe-smram-root", 4 * GiB);
+    memory_region_init_alias(&s->smram, obj, "compaq-xe-smram", s->ram, 0,
+                             COMPAQ_XE_SHADOW_SEG_SIZE);
+    memory_region_set_enabled(&s->smram, false);
+    memory_region_add_subregion(&s->smram_root, COMPAQ_XE_SHADOW_BASE,
+                                &s->smram);
+    if (s->smm) {
+        object_property_add_const_link(qdev_get_machine(), "smram",
+                                       OBJECT(&s->smram_root));
+    }
+
     /* paged registers are battery-backed; keep contents across resets */
     memset(s->paged, 0, sizeof(s->paged));
 }
@@ -807,8 +1024,8 @@ static int compaq_xe_chipset_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_compaq_xe_chipset = {
     .name = TYPE_COMPAQ_XE_CHIPSET,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(bank, CompaqXeChipsetState),
         VMSTATE_UINT8_ARRAY(paged, CompaqXeChipsetState,
@@ -824,6 +1041,12 @@ static const VMStateDescription vmstate_compaq_xe_chipset = {
         VMSTATE_UINT8(nmi_ctl, CompaqXeChipsetState),
         VMSTATE_UINT8_2DARRAY(cfg, CompaqXeChipsetState,
                               COMPAQ_XE_CFG_INDEXES, 4),
+        VMSTATE_UINT16(irq_level, CompaqXeChipsetState),
+        VMSTATE_TIMER_PTR(smi_countdown_timer, CompaqXeChipsetState),
+        VMSTATE_TIMER_PTR(pm_sys_timer, CompaqXeChipsetState),
+        VMSTATE_TIMER_PTR(pm_disp_timer, CompaqXeChipsetState),
+        VMSTATE_BOOL(pm_sys_expired, CompaqXeChipsetState),
+        VMSTATE_BOOL(pm_disp_expired, CompaqXeChipsetState),
         VMSTATE_END_OF_LIST()
     },
     .post_load = compaq_xe_chipset_post_load,
@@ -841,6 +1064,10 @@ static const Property compaq_xe_chipset_properties[] = {
                       COMPAQ_XE_BOARD_ID_DEFAULT),
     DEFINE_PROP_UINT32("eisa-id", CompaqXeChipsetState, eisa_id,
                        COMPAQ_XE_EISA_ID_DEFAULT),
+    DEFINE_PROP_BOOL("smm", CompaqXeChipsetState, smm, true),
+    /* shortened to test the idle timers */
+    DEFINE_PROP_UINT32("x-pm-minute-ms", CompaqXeChipsetState, pm_minute_ms,
+                       60000),
 };
 
 static void compaq_xe_chipset_class_init(ObjectClass *klass, const void *data)

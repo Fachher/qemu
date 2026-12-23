@@ -128,6 +128,56 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
                                      COMPAQ_XE_MEMCTL_BLOCK_BITS)
 
 /*
+ * Power management and SMI. The ROM relocates SMBASE to E0000 (F000:75E1),
+ * runs its handler from E8000 and keeps the save state at EFE00-EFFFF. SMRAM
+ * is taken to be the E000 half of the relocated RAM, visible only in SMM: POST
+ * uses just its lower 32 KB, for the video BIOS shown at C0000.
+ *
+ * Known from the ROM: the bits of 0xCD4/0xCD5 and what the handler does for
+ * each, the timer values, that 0xC4D bit 0 = 1 marks "no SMM" (the real
+ * machine reads 00h, NVDUMP).
+ * Inferred: 0xC58/0xC5C are the IRQs that count as activity for the timers
+ * 0xC5B/0xC5F (default 1002h = keyboard and mouse; bit 1 is off while the
+ * KBC sends its lock byte), 0xC5A/0xC5E further sources (bit 2 diskette,
+ * bit 3 IDE, bits 4/6 common to both timers, one of them the joystick port
+ * that the ROM reads to reload the timers); 0xC4D bit 0 masks the SMI.
+ * Assumed, no evidence for the exact values: the countdown period, the delay
+ * between "display off" and "CRTC off", 0xC5B bit 4 (only set by the APM
+ * standby request) = the next activity ends the standby.
+ */
+#define COMPAQ_XE_REG_PM_CTRL       0xC4D
+#define COMPAQ_XE_PM_NO_SMM         0x01
+#define COMPAQ_XE_REG_PM_SYS        0xC58   /* IRQ mask, sources, timer */
+#define COMPAQ_XE_REG_PM_DISP       0xC5C
+#define COMPAQ_XE_PM_SOURCES        2       /* offsets in each group */
+#define COMPAQ_XE_PM_TIMER          3
+#define COMPAQ_XE_PM_SRC_FDC        0x04
+#define COMPAQ_XE_PM_SRC_IDE        0x08
+#define COMPAQ_XE_PM_SRC_COMMON     0x50
+#define COMPAQ_XE_PM_SYS_TIME       0x0F    /* 5 minute units */
+#define COMPAQ_XE_PM_SYS_STANDBY    0x10
+#define COMPAQ_XE_PM_DISP_TIME      0x3F    /* minutes */
+#define COMPAQ_XE_PM_DISP_CRTC_OFF  0xC0
+
+#define COMPAQ_XE_REG_SMI_STATUS    0xCD4
+#define COMPAQ_XE_SMI_COUNT_MASK    0x1F
+#define COMPAQ_XE_SMI_COUNTDOWN     0x20
+#define COMPAQ_XE_SMI_COUNT_ENABLE  0x40
+#define COMPAQ_XE_SMI_REQUEST       0x80
+#define COMPAQ_XE_SMI_COUNT_MS      1       /* per count, assumed */
+#define COMPAQ_XE_REG_SMI_EVENTS    0xCD5
+#define COMPAQ_XE_SMI_EV_DISPLAY_ON     0x02
+#define COMPAQ_XE_SMI_EV_DISPLAY_OFF    0x04
+#define COMPAQ_XE_SMI_EV_IDLE_TIMERS    0x08
+#define COMPAQ_XE_SMI_EV_IDE_STANDBY    0x10
+#define COMPAQ_XE_SMI_EV_CRTC_OFF       0x20
+
+#define COMPAQ_XE_JOYSTICK          0x201
+#define COMPAQ_XE_IRQS              16
+#define COMPAQ_XE_IRQ_FDC           6
+#define COMPAQ_XE_IRQ_IDE           14
+
+/*
  * Battery-backed state, saved to the optional "drive" (raw image):
  * 0x000-0x07F CMOS (RTC time registers are not restored), 0x080-0x27F
  * paged register file.
@@ -188,6 +238,21 @@ struct CompaqXeChipsetState {
     uint8_t window[COMPAQ_XE_WINDOW_SIZE];
     uint8_t post[COMPAQ_XE_POST_SIZE];
     uint8_t nmi_ctl;
+
+    /* interrupt lines pass through to detect activity */
+    qemu_irq irq_out[COMPAQ_XE_IRQS];
+    uint16_t irq_level;
+    MemoryRegion joystick_io;
+    bool smm;
+    qemu_irq smi;
+    MemoryRegion smram_root;    /* what the CPU sees on top in SMM */
+    MemoryRegion smram;
+    QEMUTimer *smi_countdown_timer;
+    QEMUTimer *pm_sys_timer;
+    QEMUTimer *pm_disp_timer;
+    uint32_t pm_minute_ms;
+    bool pm_sys_expired;
+    bool pm_disp_expired;
 };
 
 #endif

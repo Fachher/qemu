@@ -39,6 +39,17 @@ static const int ide_iobase[MAX_IDE_BUS] = { 0x1f0, 0x170 };
 static const int ide_iobase2[MAX_IDE_BUS] = { 0x3f6, 0x376 };
 static const int ide_irq[MAX_IDE_BUS] = { 14, 15 };
 
+static void deskpro_xe466_smi(void *opaque, int n, int level)
+{
+    CPUState *cs = CPU(opaque);
+
+    if (level) {
+        cpu_interrupt(cs, CPU_INTERRUPT_SMI);
+    } else {
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_SMI);
+    }
+}
+
 static void deskpro_xe466_init(MachineState *machine)
 {
     PCMachineState *pcms = PC_MACHINE(machine);
@@ -98,7 +109,25 @@ static void deskpro_xe466_init(MachineState *machine)
                              &error_fatal);
     object_property_set_link(OBJECT(chipset), "rtc", OBJECT(x86ms->rtc),
                              &error_fatal);
+    qdev_prop_set_bit(DEVICE(chipset), "smm",
+                      x86_machine_is_smm_enabled(x86ms));
     isa_realize_and_unref(chipset, isa_bus, &error_fatal);
+    qdev_connect_gpio_out_named(DEVICE(chipset), "smi", 0,
+                                qemu_allocate_irq(deskpro_xe466_smi,
+                                                  first_cpu, 0));
+
+    /*
+     * The chipset watches the interrupt lines for activity. Not the timer,
+     * the cascade, and the lines connected above (RTC, FPU).
+     */
+    for (i = 1; i < ISA_NUM_IRQS; i++) {
+        if (i == 2 || i == irq || i == 13) {
+            continue;
+        }
+        qdev_connect_gpio_out_named(DEVICE(chipset), "irq-out", i,
+                                    x86ms->gsi[i]);
+        x86ms->gsi[i] = qdev_get_gpio_in_named(DEVICE(chipset), "irq-in", i);
+    }
 
     isa_create_simple(isa_bus, TYPE_COMPAQ_QVISION);
 
