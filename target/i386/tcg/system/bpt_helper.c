@@ -165,6 +165,15 @@ void cpu_x86_update_dr7(CPUX86State *env, uint32_t new_dr7)
     env->hflags = (env->hflags & ~HF_IOBPT_MASK) | iobpt;
 }
 
+/* DR0-DR3 hold linear addresses, EIP is an offset into CS */
+static target_ulong linear_pc(CPUX86State *env)
+{
+    if (env->hflags & HF_CS64_MASK) {
+        return env->eip;
+    }
+    return (uint32_t)(env->segs[R_CS].base + env->eip);
+}
+
 bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update)
 {
     target_ulong dr6;
@@ -178,7 +187,7 @@ bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update)
 
         switch (hw_breakpoint_type(env->dr[7], reg)) {
         case DR7_TYPE_BP_INST:
-            if (env->dr[reg] == env->eip) {
+            if (env->dr[reg] == linear_pc(env)) {
                 bp_match = true;
             }
             break;
@@ -228,7 +237,7 @@ void breakpoint_handler(CPUState *cs)
             }
         }
     } else {
-        if (cpu_breakpoint_test(cs, env->eip, BP_CPU)) {
+        if (cpu_breakpoint_test(cs, linear_pc(env), BP_CPU)) {
             check_hw_breakpoints(env, true);
             raise_exception(env, EXCP01_DB);
         }
