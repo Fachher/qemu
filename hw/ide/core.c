@@ -2292,11 +2292,12 @@ uint32_t ide_ioport_read(void *opaque, uint32_t addr)
         }
         break;
     case ATA_IOPORT_RR_DEVICE_HEAD:
-        if (!bus->ifs[0].blk && !bus->ifs[1].blk) {
-            ret = 0;
-        } else {
-            ret = s->select;
-        }
+        /*
+         * Also without a drive: the SMI handler of the Compaq Deskpro XE
+         * (F000:4D2D) looks for drive 1 until bit 4 reads as 1, which the
+         * floating bus of the real machine gives it.
+         */
+        ret = s->select;
         break;
     default:
     case ATA_IOPORT_RR_STATUS:
