@@ -463,6 +463,32 @@ static void pm_taps_init(CompaqXeChipsetState *s, MemoryRegion *io)
     }
 }
 
+static MemTxResult fpu_error_read(void *opaque, hwaddr offset, uint64_t *value,
+                                  unsigned size, MemTxAttrs attrs)
+{
+    CompaqXePMTap *tap = opaque;
+
+    *value = tap->chipset->warm ? 0xFF : (uint8_t)~COMPAQ_XE_FPU_ERROR_WARM;
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps fpu_error_ops = {
+    .read_with_attrs = fpu_error_read,
+    .write_with_attrs = pm_tap_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+};
+
+static void fpu_error_init(CompaqXeChipsetState *s, MemoryRegion *io)
+{
+    s->fpu_error.chipset = s;
+    memory_region_init_io(&s->fpu_error.io, OBJECT(s), &fpu_error_ops,
+                          &s->fpu_error, "compaq-xe-fpu-error", 1);
+    memory_region_add_subregion_overlap(io, COMPAQ_XE_FPU_ERROR,
+                                        &s->fpu_error.io, 2);
+}
+
 static uint64_t joystick_read(void *opaque, hwaddr offset, unsigned size)
 {
     pm_activity(opaque, 0, COMPAQ_XE_PM_SRC_JOYSTICK);
@@ -567,6 +593,52 @@ static uint8_t *cfg_reg(CompaqXeChipsetState *s, hwaddr offset)
     return &s->board[offset];
 }
 
+/*
+ * Values at the first instructions of POST after power-on, measured on the
+ * real machine (bios-remake/hwtest/results/deskpro-cmos-start.txt). POST has
+ * already ORed 01h into byte 3 of config index 0 there, so the bit may be
+ * clear at power-on. Registers POST overwrites before that point are not
+ * listed.
+ */
+static const struct {
+    uint16_t port;
+    uint8_t value;
+} board_power_on[] = {
+    { 0xC44, 0xFF }, { 0xC45, 0xFF }, { 0xC46, 0xFF }, { 0xC47, 0xFF },
+    { 0xC49, 0x80 },
+    { COMPAQ_XE_REG_PM_CTRL, COMPAQ_XE_PM_NO_SMM },
+    { 0xC57, 0xF3 },
+    { 0xC6A, 0xEF },
+    { COMPAQ_XE_REG_VIDEO_CTL, 0x1C },
+};
+
+static const uint8_t cfg_power_on[][4] = {
+    { 0xF8, 0x03, 0x38, 0x81 },     /* serial port A: 3F8h, on */
+    { 0xF8, 0x02, 0x38, 0x03 },     /* serial port B: 2F8h, on */
+    { 0xBC, 0x03, 0x3C, 0x13 },     /* parallel port: 3BCh, on */
+    { 0x09, 0x21, 0x60, 0x40 },     /* diskette and IDE controller, on */
+};
+
+/* Ports without a register: FFh at power-on and under DOS */
+static bool board_port_open(unsigned port)
+{
+    static const struct {
+        uint16_t first, last;
+    } open[] = {
+        { 0xC40, 0xC43 }, { 0xC4B, 0xC4C }, { 0xC50, 0xC56 },
+        { 0xC63, 0xC69 }, { 0xC6B, 0xC6B }, { 0xC6E, 0xC6E },
+        { 0xC70, 0xC7A }, { 0xC7D, 0xC7F }, { 0xCD8, 0xCD8 },
+    };
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(open); i++) {
+        if (port >= open[i].first && port <= open[i].last) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* System board registers 0xC40-0xC7F and EISA slot 0 space 0xC80-0xCFF */
 
 static uint64_t board_read(void *opaque, hwaddr offset, unsigned size)
@@ -587,6 +659,10 @@ static uint64_t board_read(void *opaque, hwaddr offset, unsigned size)
     } else if (port >= COMPAQ_XE_REG_EISA_ID &&
                port < COMPAQ_XE_REG_EISA_ID + 4) {
         value = s->eisa_id >> (8 * (port - COMPAQ_XE_REG_EISA_ID));
+    } else if (port == COMPAQ_XE_REG_IDE_DMA) {
+        value |= COMPAQ_XE_IDE_DMA_ONES;
+    } else if (board_port_open(port)) {
+        value = 0xFF;
     }
     trace_compaq_xe_board_read(COMPAQ_XE_BOARD_BASE + offset, value);
     return value;
@@ -843,10 +919,14 @@ static bool shadow_init(CompaqXeChipsetState *s, MemoryRegion *sysmem,
 static uint64_t window_read(void *opaque, hwaddr offset, unsigned size)
 {
     CompaqXeChipsetState *s = opaque;
+    hwaddr port = COMPAQ_XE_WINDOW_BASE + offset;
+    uint8_t value = 0xFF;
 
-    trace_compaq_xe_board_read(COMPAQ_XE_WINDOW_BASE + offset,
-                               s->window[offset]);
-    return s->window[offset];
+    if (port == COMPAQ_XE_REG_RELOC || port == COMPAQ_XE_REG_CACHE_CTRL) {
+        value = s->window[offset];
+    }
+    trace_compaq_xe_board_read(port, value);
+    return value;
 }
 
 static void window_write(void *opaque, hwaddr offset, uint64_t value,
@@ -922,16 +1002,20 @@ BYTE_IO_OPS(joystick);
 static void compaq_xe_chipset_reset(DeviceState *dev)
 {
     CompaqXeChipsetState *s = COMPAQ_XE_CHIPSET(dev);
+    int i;
 
     s->bank = 0;
     memset(s->board, 0, sizeof(s->board));
+    for (i = 0; i < ARRAY_SIZE(board_power_on); i++) {
+        *board_reg(s, board_power_on[i].port) = board_power_on[i].value;
+    }
     memset(s->cfg, 0, sizeof(s->cfg));
-    s->cfg[COMPAQ_XE_CFG_PERIPH][0] = COMPAQ_XE_PERIPH_FDC_ON;
-    s->cfg[COMPAQ_XE_CFG_PERIPH][1] = COMPAQ_XE_PERIPH_IDE_ON;
+    memcpy(s->cfg, cfg_power_on, sizeof(cfg_power_on));
     update_periph(s);
     memset(s->window, 0, sizeof(s->window));
     s->window[COMPAQ_XE_REG_RELOC - COMPAQ_XE_WINDOW_BASE] =
         COMPAQ_XE_RELOC_READ_ROM | COMPAQ_XE_RELOC_E000_OFF;
+    s->window[COMPAQ_XE_REG_CACHE_CTRL - COMPAQ_XE_WINDOW_BASE] = 0xBF;
     memset(s->post, 0, sizeof(s->post));
     s->nmi_ctl = 0;
     s->irq_level = 0;
@@ -941,6 +1025,7 @@ static void compaq_xe_chipset_reset(DeviceState *dev)
     timer_del(s->pm_sys_timer);
     timer_del(s->pm_disp_timer);
     /* the translation table is not cleared by the CPU resets POST performs */
+    s->warm = s->memctl_powered;
     if (!s->memctl_powered) {
         memctl_power_on(s);
         s->memctl_powered = true;
@@ -1033,6 +1118,7 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
         memory_region_add_subregion_overlap(io, parallel_bases[1],
                                             &s->parallel_off, 1);
         pm_taps_init(s, io);
+        fpu_error_init(s, io);
     }
 
     if (!s->bios || !s->rtc || !s->ram) {
@@ -1116,8 +1202,8 @@ static int compaq_xe_chipset_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_compaq_xe_chipset = {
     .name = TYPE_COMPAQ_XE_CHIPSET,
-    .version_id = 4,
-    .minimum_version_id = 4,
+    .version_id = 5,
+    .minimum_version_id = 5,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(bank, CompaqXeChipsetState),
         VMSTATE_UINT8_ARRAY(paged, CompaqXeChipsetState,
@@ -1130,6 +1216,7 @@ static const VMStateDescription vmstate_compaq_xe_chipset = {
         VMSTATE_UINT16_ARRAY(memctl_map, CompaqXeChipsetState,
                              COMPAQ_XE_MEMCTL_ENTRIES),
         VMSTATE_BOOL(memctl_powered, CompaqXeChipsetState),
+        VMSTATE_BOOL(warm, CompaqXeChipsetState),
         VMSTATE_UINT8(nmi_ctl, CompaqXeChipsetState),
         VMSTATE_UINT8_2DARRAY(cfg, CompaqXeChipsetState,
                               COMPAQ_XE_CFG_INDEXES, 4),

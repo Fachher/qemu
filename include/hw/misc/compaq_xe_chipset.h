@@ -53,6 +53,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 #define COMPAQ_XE_BOARD_ID_DEFAULT  0x4C
 #define COMPAQ_XE_EISA_ID_DEFAULT   0x4CFF118E  /* bytes C80h..C83h */
 
+/* bit 0 = IRQ12 from the mouse, bit 3 = IDE DMA; bits 7, 6 and 4 read as 1 */
+#define COMPAQ_XE_REG_IDE_DMA       0xC6D
+#define COMPAQ_XE_IDE_DMA_ONES      0xD0
+
 /*
  * EISA slot 0 indexed configuration: 0xC94 selects the register file, whose
  * four bytes appear at 0xC98-0xC9B. Index 3 controls the on-board
@@ -78,6 +82,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 #define COMPAQ_XE_PORT_ENABLE       0x01    /* byte 3 */
 
 #define COMPAQ_XE_REG_RELOC         0x878
+#define COMPAQ_XE_REG_CACHE_CTRL    0x87A   /* bit 6 = cache on */
 #define COMPAQ_XE_RELOC_READ_ROM    0x01    /* 1: E0000-FFFFF reads ROM */
 #define COMPAQ_XE_RELOC_WRITE       0x02    /* 1: shadow RAM writable */
 /*
@@ -181,6 +186,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 #define COMPAQ_XE_SMI_EV_CRTC_OFF       0x20
 
 #define COMPAQ_XE_JOYSTICK          0x201
+/*
+ * FPU error latch. Reading it, POST takes bit 7 = 0 for a power-on reset.
+ * The other bits were not measured.
+ */
+#define COMPAQ_XE_FPU_ERROR         0xF0
+#define COMPAQ_XE_FPU_ERROR_WARM    0x80
 #define COMPAQ_XE_IRQS              16
 
 /*
@@ -204,7 +215,7 @@ typedef struct CompaqXeShadowSeg {
     uint64_t rom_offset;    /* offset of this segment in the BIOS image */
 } CompaqXeShadowSeg;
 
-/* Watches a port of another device for activity */
+/* Lies over a port of another device: watches it or changes what it reads */
 typedef struct CompaqXePMTap {
     MemoryRegion io;
     CompaqXeChipsetState *chipset;
@@ -235,6 +246,7 @@ struct CompaqXeChipsetState {
     MemoryRegion memctl_open_bus;       /* unmapped blocks above 1 MB */
     uint16_t memctl_map[COMPAQ_XE_MEMCTL_ENTRIES];
     bool memctl_powered;    /* the table survives CPU resets */
+    bool warm;              /* not the first reset since power-on */
 
     BlockBackend *blk;
     MC146818RtcState *rtc;
@@ -257,6 +269,7 @@ struct CompaqXeChipsetState {
     uint16_t irq_level;
     MemoryRegion joystick_io;
     CompaqXePMTap pm_tap[COMPAQ_XE_PM_TAPS];
+    CompaqXePMTap fpu_error;
     bool smm;
     qemu_irq smi;
     MemoryRegion smram_root;    /* what the CPU sees on top in SMM */

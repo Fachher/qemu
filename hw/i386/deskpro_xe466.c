@@ -34,6 +34,9 @@ static GlobalProperty deskpro_xe466_props[] = {
      * bit 2 = F1 in the POST configuration-update box saves (E000:9BFA)
      */
     { "i8042", "inport", "0xdf" },
+    /* CPU ID 0435h (486DX2), as the real machine reports it after a reset */
+    { X86_CPU_TYPE_NAME("486"), "model", "3" },
+    { X86_CPU_TYPE_NAME("486"), "stepping", "5" },
 };
 
 static const int ide_iobase[MAX_IDE_BUS] = { 0x1f0, 0x170 };
@@ -94,7 +97,9 @@ static void deskpro_xe466_init(MachineState *machine)
     isa_bus_register_input_irqs(isa_bus, x86ms->gsi);
 
     x86ms->rtc = isa_new(TYPE_MC146818_RTC);
-    qdev_prop_set_int32(DEVICE(x86ms->rtc), "base_year", 1900);
+    qdev_prop_set_int32(DEVICE(x86ms->rtc), "base_year", 2000);
+    /* CMOS 37h holds a password checksum here, not the century */
+    qdev_prop_set_bit(DEVICE(x86ms->rtc), "x-ps2-century", false);
     isa_realize_and_unref(x86ms->rtc, isa_bus, &error_fatal);
     irq = object_property_get_uint(OBJECT(x86ms->rtc), "irq", &error_fatal);
     isa_connect_gpio_out(ISA_DEVICE(x86ms->rtc), 0, irq);
