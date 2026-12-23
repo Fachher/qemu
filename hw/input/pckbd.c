@@ -52,6 +52,11 @@
 #define KBD_CCMD_WRITE_RAM_END     0x7F
 /* Get controller version */
 #define KBD_CCMD_GET_VERSION       0xA1
+/* Scan codes (set 1) that go with the hot key */
+#define KBD_CODE_CTRL              0x1D
+#define KBD_CODE_ALT               0x38
+#define KBD_HOT_KEY_CTRL           0x01
+#define KBD_HOT_KEY_ALT            0x02
 /* Is a password loaded? */
 #define KBD_CCMD_PASSWORD_TEST     0xA4
 /* Load the password: scan codes, ends with 0 */
@@ -201,10 +206,68 @@ static uint8_t kbd_pending(KBDState *s)
     }
 }
 
+static void kbd_set_locked(KBDState *s, bool locked)
+{
+    s->locked = locked;
+    s->password_pos = 0;
+    s->lock_pending = false;
+    s->hot_key_mods = 0;
+    qemu_set_irq(s->blank_out,
+                 locked && (s->ram[KBD_RAM_OPTIONS] & KBD_RAM_OPT_BLANK));
+}
+
+/*
+ * Compaq QuickLock: the hot key together with Ctrl and Alt locks the keyboard
+ * if a password is loaded. Looks at the next scan code before the system gets
+ * it; returns true if it was taken out. The lock waits until Ctrl and Alt are
+ * released, so that the system sees their break codes (assumption, the
+ * controller's firmware is not known).
+ */
+static bool kbd_hot_key(KBDState *s)
+{
+    PS2State *kbd = PS2_DEVICE(&s->ps2kbd);
+    uint8_t code, mod;
+
+    if (!s->ram[KBD_RAM_HOT_KEY] || !s->password_loaded || s->locked ||
+        ps2_queue_empty(kbd)) {
+        return false;
+    }
+    code = kbd->queue.data[kbd->queue.rptr];
+    mod = (code & 0x7F) == KBD_CODE_CTRL ? KBD_HOT_KEY_CTRL :
+          (code & 0x7F) == KBD_CODE_ALT ? KBD_HOT_KEY_ALT : 0;
+    if (mod) {
+        s->hot_key_mods = code & 0x80 ? s->hot_key_mods & ~mod :
+                                        s->hot_key_mods | mod;
+        return false;
+    }
+    if ((code & 0x7F) != s->ram[KBD_RAM_HOT_KEY]) {
+        return false;
+    }
+    if (code & 0x80) {
+        if (!s->lock_pending) {
+            return false;
+        }
+    } else if (s->hot_key_mods == (KBD_HOT_KEY_CTRL | KBD_HOT_KEY_ALT)) {
+        s->lock_pending = true;
+    } else {
+        return false;
+    }
+    s->lock_busy = true;
+    ps2_read_data(kbd);
+    s->lock_busy = false;
+    return true;
+}
+
 /* update irq and KBD_STAT_[MOUSE_]OBF */
 static void kbd_update_irq(KBDState *s)
 {
     uint8_t pending = kbd_pending(s);
+
+    while ((pending & KBD_PENDING_KBD) &&
+           !(pending & (KBD_PENDING_CTRL_KBD | KBD_PENDING_CTRL_AUX)) &&
+           kbd_hot_key(s)) {
+        pending = kbd_pending(s);
+    }
 
     s->status &= ~(KBD_STAT_OBF | KBD_STAT_MOUSE_OBF);
     s->outport &= ~(KBD_OUT_OBF | KBD_OUT_MOUSE_OBF);
@@ -230,6 +293,10 @@ static void kbd_update_irq(KBDState *s)
 
 static void kbd_safe_update_irq(KBDState *s)
 {
+    /* the scan codes are being read here, not by the system */
+    if (s->lock_busy) {
+        return;
+    }
     /*
      * with KBD_STAT_OBF set, a call to kbd_read_data() will eventually call
      * kbd_update_irq()
@@ -265,7 +332,7 @@ static void kbd_locked_input(KBDState *s)
             s->password_pos++;
         }
         if (s->password_pos == s->password_len) {
-            s->locked = false;
+            kbd_set_locked(s, false);
             if (s->ram[KBD_RAM_UNLOCK_BYTE]) {
                 kbd_queue(s, s->ram[KBD_RAM_UNLOCK_BYTE], 0);
             }
@@ -285,6 +352,7 @@ static void kbd_update_kbd_irq(void *opaque, int level)
             s->lock_busy = false;
         }
         if (s->locked || s->lock_busy) {
+            s->pending &= ~KBD_PENDING_KBD;
             return;
         }
         /* deliver what was typed or moved after the password */
@@ -413,8 +481,7 @@ static void kbd_write_command(void *opaque, hwaddr addr,
         break;
     case KBD_CCMD_PASSWORD_ENABLE:
         if (s->password_loaded && !s->locked) {
-            s->locked = true;
-            s->password_pos = 0;
+            kbd_set_locked(s, true);
             if (s->ram[KBD_RAM_LOCK_BYTE]) {
                 kbd_queue(s, s->ram[KBD_RAM_LOCK_BYTE], 0);
             }
@@ -442,6 +509,8 @@ static void kbd_write_command(void *opaque, hwaddr addr,
         break;
     case KBD_CCMD_KBD_ENABLE:
         s->mode &= ~KBD_MODE_DISABLE_KBD;
+        /* a controller byte queued while disabled still needs its interrupt */
+        kbd_update_irq_lines(s);
         kbd_safe_update_irq(s);
         break;
     case KBD_CCMD_READ_INPORT:
@@ -481,6 +550,7 @@ static uint64_t kbd_read_data(void *opaque, hwaddr addr,
                               unsigned size)
 {
     KBDState *s = opaque;
+    bool lock;
 
     if (s->status & KBD_STAT_OBF) {
         kbd_deassert_irq(s);
@@ -489,7 +559,14 @@ static uint64_t kbd_read_data(void *opaque, hwaddr addr,
                 timer_mod(s->throttle_timer,
                           qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 1000);
             }
+            lock = s->lock_pending && !s->hot_key_mods;
+            if (lock) {
+                kbd_set_locked(s, true);
+            }
             s->obdata = ps2_read_data(PS2_DEVICE(&s->ps2kbd));
+            if (lock && s->ram[KBD_RAM_LOCK_BYTE]) {
+                kbd_queue(s, s->ram[KBD_RAM_LOCK_BYTE], 0);
+            }
         } else if (s->obsrc & KBD_OBSRC_MOUSE) {
             s->obdata = ps2_read_data(PS2_DEVICE(&s->ps2mouse));
         } else if (s->obsrc & KBD_OBSRC_CTRL) {
@@ -573,7 +650,7 @@ static void kbd_reset(void *opaque)
     s->pending = 0;
     s->password_loaded = false;
     s->password_len = 0;
-    s->locked = false;
+    kbd_set_locked(s, false);
     kbd_deassert_irq(s);
     if (s->throttle_timer) {
         timer_del(s->throttle_timer);
@@ -666,8 +743,8 @@ static bool kbd_password_needed(void *opaque)
 
 static const VMStateDescription vmstate_kbd_password = {
     .name = "pckbd/password",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .needed = kbd_password_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(ram, KBDState, 32),
@@ -676,6 +753,8 @@ static const VMStateDescription vmstate_kbd_password = {
         VMSTATE_UINT8(password_pos, KBDState),
         VMSTATE_BOOL(password_loaded, KBDState),
         VMSTATE_BOOL(locked, KBDState),
+        VMSTATE_BOOL(lock_pending, KBDState),
+        VMSTATE_UINT8(hot_key_mods, KBDState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -966,6 +1045,7 @@ static void i8042_initfn(Object *obj)
                             TYPE_PS2_MOUSE_DEVICE);
 
     qdev_init_gpio_out_named(DEVICE(obj), &s->a20_out, I8042_A20_LINE, 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->blank_out, I8042_BLANK_LINE, 1);
 
     qdev_init_gpio_out(DEVICE(obj), s->irqs, 2);
     qdev_init_gpio_in_named(DEVICE(obj), i8042_set_kbd_irq,

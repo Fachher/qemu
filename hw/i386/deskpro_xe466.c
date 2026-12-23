@@ -16,6 +16,7 @@
 #include "hw/dma/i8257.h"
 #include "hw/i386/pc.h"
 #include "hw/ide/isa.h"
+#include "hw/input/i8042.h"
 #include "hw/ide/ide-bus.h"
 #include "hw/misc/compaq_xe_chipset.h"
 #include "hw/rtc/mc146818rtc.h"
@@ -58,7 +59,8 @@ static void deskpro_xe466_init(MachineState *machine)
     MemoryRegion *system_memory = get_system_memory();
     MemoryRegion *ram_below_4g;
     ISABus *isa_bus;
-    ISADevice *chipset;
+    ISADevice *chipset, *qvision;
+    Object *kbc;
     GSIState *gsi_state;
     DriveInfo *hd[MAX_IDE_BUS * MAX_IDE_DEVS];
     uint32_t irq;
@@ -129,10 +131,16 @@ static void deskpro_xe466_init(MachineState *machine)
         x86ms->gsi[i] = qdev_get_gpio_in_named(DEVICE(chipset), "irq-in", i);
     }
 
-    isa_create_simple(isa_bus, TYPE_COMPAQ_QVISION);
+    qvision = isa_create_simple(isa_bus, TYPE_COMPAQ_QVISION);
 
     pc_basic_device_init(pcms, isa_bus, x86ms->gsi, x86ms->rtc,
                          !MACHINE_CLASS(pcmc)->no_floppy, 0x4);
+    kbc = object_resolve_path_type("", TYPE_I8042, NULL);
+    if (kbc) {
+        qdev_connect_gpio_out_named(DEVICE(kbc), I8042_BLANK_LINE, 0,
+                                    qdev_get_gpio_in_named(DEVICE(qvision),
+                                                           "blank", 0));
+    }
 
     ide_drive_get(hd, ARRAY_SIZE(hd));
     for (i = 0; i < MAX_IDE_BUS; i++) {

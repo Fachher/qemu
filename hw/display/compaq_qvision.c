@@ -13,6 +13,7 @@
 #include "qapi/error.h"
 #include "hw/isa/isa.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/irq.h"
 #include "hw/display/compaq_qvision.h"
 #include "migration/vmstate.h"
 #include "ui/console.h"
@@ -23,6 +24,7 @@
 #define QVISION_VGA_BASE    0x3B0
 #define QVISION_VGA_SIZE    0x30
 #define QVISION_GR_STD_REGS 9
+#define QVISION_AR_ENABLE   0x20
 #define QVISION_IS0_SENSE   0x10
 /* 6-bit DAC level the sense comparator trips at on a terminated output */
 #define QVISION_SENSE_LEVEL 0x20
@@ -36,7 +38,62 @@ struct CompaqQVisionState {
     MemoryRegion io;
     uint8_t gr_index;
     uint8_t gr_ext[256];
+    bool blank;         /* QuickBlank, from the keyboard controller */
 };
+
+/*
+ * How the blanking reaches the video output is not known; here it acts like
+ * the attribute controller's palette enable bit.
+ */
+static uint8_t qvision_blank_begin(VGACommonState *vga)
+{
+    CompaqQVisionState *s = container_of(vga, CompaqQVisionState, vga);
+    uint8_t ar_index = vga->ar_index;
+
+    if (s->blank) {
+        vga->ar_index &= ~QVISION_AR_ENABLE;
+    }
+    return ar_index;
+}
+
+static bool qvision_gfx_update(void *opaque)
+{
+    VGACommonState *vga = opaque;
+    uint8_t ar_index = qvision_blank_begin(vga);
+    bool done = vga->hw_ops->gfx_update(vga);
+
+    vga->ar_index = ar_index;
+    return done;
+}
+
+static void qvision_text_update(void *opaque, uint32_t *chardata)
+{
+    VGACommonState *vga = opaque;
+    uint8_t ar_index = qvision_blank_begin(vga);
+
+    vga->hw_ops->text_update(vga, chardata);
+    vga->ar_index = ar_index;
+}
+
+static void qvision_invalidate(void *opaque)
+{
+    VGACommonState *vga = opaque;
+
+    vga->hw_ops->invalidate(vga);
+}
+
+static const GraphicHwOps qvision_hw_ops = {
+    .invalidate = qvision_invalidate,
+    .gfx_update = qvision_gfx_update,
+    .text_update = qvision_text_update,
+};
+
+static void qvision_set_blank(void *opaque, int n, int level)
+{
+    CompaqQVisionState *s = opaque;
+
+    s->blank = level;
+}
 
 static bool qvision_gr_is_ext(CompaqQVisionState *s)
 {
@@ -145,18 +202,20 @@ static void qvision_realize(DeviceState *dev, Error **errp)
                           "compaq-qvision", QVISION_VGA_SIZE);
     isa_register_ioport(isa, &s->io, QVISION_VGA_BASE);
 
-    vga->con = qemu_graphic_console_create(dev, 0, vga->hw_ops, vga);
+    vga->con = qemu_graphic_console_create(dev, 0, &qvision_hw_ops, vga);
+    qdev_init_gpio_in_named(dev, qvision_set_blank, "blank", 1);
 }
 
 static const VMStateDescription vmstate_qvision = {
     .name = TYPE_COMPAQ_QVISION,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT(vga, CompaqQVisionState, 0, vmstate_vga_common,
                        VGACommonState),
         VMSTATE_UINT8(gr_index, CompaqQVisionState),
         VMSTATE_UINT8_ARRAY(gr_ext, CompaqQVisionState, 256),
+        VMSTATE_BOOL_V(blank, CompaqQVisionState, 2),
         VMSTATE_END_OF_LIST()
     }
 };

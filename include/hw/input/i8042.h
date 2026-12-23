@@ -21,6 +21,9 @@
 #define KBD_PASSWORD_MAX           16
 
 /* controller RAM used by the password security (IBM PS/2) */
+#define KBD_RAM_HOT_KEY            0x08    /* Compaq: locks with Ctrl+Alt */
+#define KBD_RAM_OPTIONS            0x10    /* Compaq */
+#define KBD_RAM_OPT_BLANK          0x02    /* blank the screen while locked */
 #define KBD_RAM_LOCK_BYTE          0x13    /* sent when locked, 0 = none */
 #define KBD_RAM_UNLOCK_BYTE        0x14    /* sent when the password matched */
 #define KBD_RAM_IGNORE1            0x16    /* scan codes to ignore */
@@ -39,6 +42,9 @@ typedef struct KBDState {
     bool password_loaded;
     bool locked;
     bool lock_busy;
+    bool lock_pending;      /* hot key pressed, Ctrl or Alt still held */
+    uint8_t hot_key_mods;
+    qemu_irq blank_out;
     uint32_t migration_flags;
     uint32_t obsrc;
     bool outport_present;
@@ -104,6 +110,7 @@ struct MMIOKBDState {
 };
 
 #define I8042_A20_LINE "a20"
+#define I8042_BLANK_LINE "blank"
 
 
 void i8042_isa_mouse_fake_event(ISAKBDState *isa);
