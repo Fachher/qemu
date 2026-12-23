@@ -146,8 +146,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
  * Inferred: the other bits of 0xC58/0xC5C are IRQs too (default 1002h =
  * keyboard and mouse); 0xC4D bit 0 masks the SMI.
  * Assumed: "CRTC off" comes 10 minutes after "display off".
- * Not modelled: 0xC5A/0xC5E bits 1 and 4; bits 2 and 3 take the interrupt that
- * ends an access instead of the access.
+ * Port 3F2h counts as diskette too: the ROM masks bit 2 while it writes there.
+ * Not modelled: 0xC5A/0xC5E bit 4; whether the neighbouring ports count.
  */
 #define COMPAQ_XE_REG_PM_CTRL       0xC4D
 #define COMPAQ_XE_PM_NO_SMM         0x01
@@ -156,9 +156,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 #define COMPAQ_XE_REG_PM_DISP       0xC5C
 #define COMPAQ_XE_PM_SOURCES        2       /* offsets in each group */
 #define COMPAQ_XE_PM_TIMER          3
+#define COMPAQ_XE_PM_SRC_LPT        0x02
 #define COMPAQ_XE_PM_SRC_FDC        0x04
 #define COMPAQ_XE_PM_SRC_IDE        0x08
 #define COMPAQ_XE_PM_SRC_JOYSTICK   0x40
+#define COMPAQ_XE_PM_TAPS           4
 #define COMPAQ_XE_PM_SYS_TIME       0x0F    /* 5 minute units */
 #define COMPAQ_XE_PM_SYS_STANDBY    0x10    /* reads as 0 */
 #define COMPAQ_XE_PM_DISP_TIME      0x3F    /* minutes */
@@ -180,8 +182,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 
 #define COMPAQ_XE_JOYSTICK          0x201
 #define COMPAQ_XE_IRQS              16
-#define COMPAQ_XE_IRQ_FDC           6
-#define COMPAQ_XE_IRQ_IDE           14
 
 /*
  * Battery-backed state, saved to the optional "drive" (raw image):
@@ -203,6 +203,13 @@ typedef struct CompaqXeShadowSeg {
     hwaddr base;
     uint64_t rom_offset;    /* offset of this segment in the BIOS image */
 } CompaqXeShadowSeg;
+
+/* Watches a port of another device for activity */
+typedef struct CompaqXePMTap {
+    MemoryRegion io;
+    CompaqXeChipsetState *chipset;
+    uint8_t source;
+} CompaqXePMTap;
 
 struct CompaqXeChipsetState {
     ISADevice parent_obj;
@@ -249,6 +256,7 @@ struct CompaqXeChipsetState {
     qemu_irq irq_out[COMPAQ_XE_IRQS];
     uint16_t irq_level;
     MemoryRegion joystick_io;
+    CompaqXePMTap pm_tap[COMPAQ_XE_PM_TAPS];
     bool smm;
     qemu_irq smi;
     MemoryRegion smram_root;    /* what the CPU sees on top in SMM */

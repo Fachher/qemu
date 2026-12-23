@@ -368,18 +368,99 @@ static void pm_activity(CompaqXeChipsetState *s, uint16_t irqs,
     }
 }
 
-/* Diskette and IDE accesses are detected by the interrupt that ends them */
 static void pm_irq(void *opaque, int n, int level)
 {
     CompaqXeChipsetState *s = opaque;
     uint16_t bit = 1 << n;
 
     if (level && !(s->irq_level & bit)) {
-        pm_activity(s, bit, n == COMPAQ_XE_IRQ_FDC ? COMPAQ_XE_PM_SRC_FDC :
-                            n == COMPAQ_XE_IRQ_IDE ? COMPAQ_XE_PM_SRC_IDE : 0);
+        pm_activity(s, bit, 0);
     }
     s->irq_level = level ? s->irq_level | bit : s->irq_level & ~bit;
     qemu_set_irq(s->irq_out[n], level);
+}
+
+/*
+ * A tap sits on top of a port of another device, reports the activity and
+ * passes the access on to the region that would have answered without it: the
+ * device or, while the port is switched off, its *_off region.
+ */
+static MemoryRegion *pm_tap_target(CompaqXePMTap *tap)
+{
+    MemoryRegion *mr;
+
+    /* sorted by priority */
+    QTAILQ_FOREACH(mr, &tap->io.container->subregions, subregions_link) {
+        if (mr != &tap->io && mr->enabled && mr->addr <= tap->io.addr &&
+            tap->io.addr - mr->addr < memory_region_size(mr)) {
+            return mr;
+        }
+    }
+    return NULL;
+}
+
+static MemTxResult pm_tap_read(void *opaque, hwaddr offset, uint64_t *value,
+                               unsigned size, MemTxAttrs attrs)
+{
+    CompaqXePMTap *tap = opaque;
+    MemoryRegion *mr = pm_tap_target(tap);
+
+    pm_activity(tap->chipset, 0, tap->source);
+    if (!mr) {
+        *value = ~0ULL;
+        return MEMTX_OK;
+    }
+    return memory_region_dispatch_read(mr, tap->io.addr - mr->addr + offset,
+                                       value, size_memop(size) | MO_LE, attrs);
+}
+
+static MemTxResult pm_tap_write(void *opaque, hwaddr offset, uint64_t value,
+                                unsigned size, MemTxAttrs attrs)
+{
+    CompaqXePMTap *tap = opaque;
+    MemoryRegion *mr = pm_tap_target(tap);
+
+    pm_activity(tap->chipset, 0, tap->source);
+    if (!mr) {
+        return MEMTX_OK;
+    }
+    return memory_region_dispatch_write(mr, tap->io.addr - mr->addr + offset,
+                                        value, size_memop(size) | MO_LE,
+                                        attrs);
+}
+
+static const MemoryRegionOps pm_tap_ops = {
+    .read_with_attrs = pm_tap_read,
+    .write_with_attrs = pm_tap_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void pm_taps_init(CompaqXeChipsetState *s, MemoryRegion *io)
+{
+    static const struct {
+        uint16_t port;
+        uint8_t source;
+    } taps[COMPAQ_XE_PM_TAPS] = {
+        { 0x378, COMPAQ_XE_PM_SRC_LPT },
+        { 0x3F2, COMPAQ_XE_PM_SRC_FDC },
+        { 0x3F4, COMPAQ_XE_PM_SRC_FDC },
+        { 0x1F7, COMPAQ_XE_PM_SRC_IDE },
+    };
+    int i;
+
+    for (i = 0; i < COMPAQ_XE_PM_TAPS; i++) {
+        CompaqXePMTap *tap = &s->pm_tap[i];
+
+        tap->chipset = s;
+        tap->source = taps[i].source;
+        memory_region_init_io(&tap->io, OBJECT(s), &pm_tap_ops, tap,
+                              "compaq-xe-pm-tap", 1);
+        /* the *_off regions behind it belong to this device too */
+        tap->io.disable_reentrancy_guard = true;
+        memory_region_add_subregion_overlap(io, taps[i].port, &tap->io, 2);
+    }
 }
 
 static uint64_t joystick_read(void *opaque, hwaddr offset, unsigned size)
@@ -951,6 +1032,7 @@ static void compaq_xe_chipset_realize(DeviceState *dev, Error **errp)
         memory_region_set_enabled(&s->parallel_off, false);
         memory_region_add_subregion_overlap(io, parallel_bases[1],
                                             &s->parallel_off, 1);
+        pm_taps_init(s, io);
     }
 
     if (!s->bios || !s->rtc || !s->ram) {
