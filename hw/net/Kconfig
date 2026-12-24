@@ -76,6 +76,11 @@ config NE2000_ISA
     depends on ISA_BUS
     select NE2000_COMMON
 
+config TC509B_ISA
+    bool
+    default y
+    depends on ISA_BUS
+
 config OPENCORES_ETH
     bool
 
