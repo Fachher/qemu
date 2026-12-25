@@ -472,9 +472,18 @@ static MemTxResult fpu_error_read(void *opaque, hwaddr offset, uint64_t *value,
     return MEMTX_OK;
 }
 
+static MemTxResult fpu_error_write(void *opaque, hwaddr offset, uint64_t value,
+                                   unsigned size, MemTxAttrs attrs)
+{
+    CompaqXePMTap *tap = opaque;
+
+    tap->chipset->warm = true;
+    return pm_tap_write(opaque, offset, value, size, attrs);
+}
+
 static const MemoryRegionOps fpu_error_ops = {
     .read_with_attrs = fpu_error_read,
-    .write_with_attrs = pm_tap_write,
+    .write_with_attrs = fpu_error_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
     .impl = { .min_access_size = 1, .max_access_size = 1 },

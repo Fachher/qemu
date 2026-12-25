@@ -187,7 +187,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(CompaqXeChipsetState, COMPAQ_XE_CHIPSET)
 
 #define COMPAQ_XE_JOYSTICK          0x201
 /*
- * FPU error latch. Reading it, POST takes bit 7 = 0 for a power-on reset.
+ * FPU error latch. Reading it, POST takes bit 7 = 0 for a power-on reset. A
+ * write sets the bit (inferred): restarts without a CPU reset rely on it.
  * The other bits were not measured.
  */
 #define COMPAQ_XE_FPU_ERROR         0xF0
@@ -246,7 +247,7 @@ struct CompaqXeChipsetState {
     MemoryRegion memctl_open_bus;       /* unmapped blocks above 1 MB */
     uint16_t memctl_map[COMPAQ_XE_MEMCTL_ENTRIES];
     bool memctl_powered;    /* the table survives CPU resets */
-    bool warm;              /* not the first reset since power-on */
+    bool warm;              /* reset or write to F0h since power-on */
 
     BlockBackend *blk;
     MC146818RtcState *rtc;
