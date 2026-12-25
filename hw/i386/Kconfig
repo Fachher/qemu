@@ -107,6 +107,7 @@ config DESKPRO_XE466
     select IDE_ISA
     select COMPAQ_XE_CHIPSET
     select COMPAQ_QVISION
+    select ET4000_ISA
 
 config Q35
     bool

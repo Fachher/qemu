@@ -39,6 +39,11 @@ static GlobalProperty deskpro_xe466_props[] = {
     { X86_CPU_TYPE_NAME("486"), "stepping", "5" },
 };
 
+/* An add-in graphics card: the board reports its own video as disabled */
+#define DESKPRO_XE466_INPORT_NO_VIDEO   "0xcf"
+
+static bool onboard_video = true;
+
 static const int ide_iobase[MAX_IDE_BUS] = { 0x1f0, 0x170 };
 static const int ide_iobase2[MAX_IDE_BUS] = { 0x3f6, 0x376 };
 static const int ide_irq[MAX_IDE_BUS] = { 14, 15 };
@@ -62,7 +67,7 @@ static void deskpro_xe466_init(MachineState *machine)
     MemoryRegion *system_memory = get_system_memory();
     MemoryRegion *ram_below_4g;
     ISABus *isa_bus;
-    ISADevice *chipset, *qvision;
+    ISADevice *chipset, *qvision = NULL;
     Object *kbc;
     GSIState *gsi_state;
     DriveInfo *hd[MAX_IDE_BUS * MAX_IDE_DEVS];
@@ -136,12 +141,17 @@ static void deskpro_xe466_init(MachineState *machine)
         x86ms->gsi[i] = qdev_get_gpio_in_named(DEVICE(chipset), "irq-in", i);
     }
 
-    qvision = isa_create_simple(isa_bus, TYPE_COMPAQ_QVISION);
+    if (onboard_video) {
+        qvision = isa_create_simple(isa_bus, TYPE_COMPAQ_QVISION);
+    } else {
+        object_register_sugar_prop(TYPE_I8042, "inport",
+                                   DESKPRO_XE466_INPORT_NO_VIDEO, true);
+    }
 
     pc_basic_device_init(pcms, isa_bus, x86ms->gsi, x86ms->rtc,
                          !MACHINE_CLASS(pcmc)->no_floppy, 0x4);
     kbc = object_resolve_path_type("", TYPE_I8042, NULL);
-    if (kbc) {
+    if (kbc && qvision) {
         qdev_connect_gpio_out_named(DEVICE(kbc), I8042_BLANK_LINE, 0,
                                     qdev_get_gpio_in_named(DEVICE(qvision),
                                                            "blank", 0));
@@ -157,6 +167,17 @@ static void deskpro_xe466_init(MachineState *machine)
         busname[4] = '0' + i;
         pcms->idebus[i] = qdev_get_child_bus(DEVICE(dev), busname);
     }
+}
+
+static bool deskpro_xe466_get_onboard_video(Object *obj, Error **errp)
+{
+    return onboard_video;
+}
+
+static void deskpro_xe466_set_onboard_video(Object *obj, bool value,
+                                            Error **errp)
+{
+    onboard_video = value;
 }
 
 static void deskpro_xe466_machine_options(MachineClass *m)
@@ -178,6 +199,11 @@ static void deskpro_xe466_machine_options(MachineClass *m)
     pcmc->gigabyte_align = false;
     pcmc->smbios_legacy_mode = true;
     pcmc->has_reserved_memory = false;
+    object_class_property_add_bool(OBJECT_CLASS(m), "onboard-video",
+                                   deskpro_xe466_get_onboard_video,
+                                   deskpro_xe466_set_onboard_video);
+    object_class_property_set_description(OBJECT_CLASS(m), "onboard-video",
+        "on-board QVision; off for an add-in graphics card");
     compat_props_add(m->compat_props, deskpro_xe466_props,
                      G_N_ELEMENTS(deskpro_xe466_props));
 }

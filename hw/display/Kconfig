@@ -53,6 +53,11 @@ config COMPAQ_QVISION
     depends on ISA_BUS
     select VGA
 
+config ET4000_ISA
+    bool
+    depends on ISA_BUS
+    select VGA
+
 config VGA_ISA
     bool
     depends on ISA_BUS
