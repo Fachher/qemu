@@ -25,6 +25,21 @@
 #define QVISION_VGA_SIZE    0x30
 #define QVISION_GR_STD_REGS 9
 #define QVISION_AR_ENABLE   0x20
+#define QVISION_AR10_8BIT   0x40
+
+/* extended graphics controller registers */
+#define QVISION_GR_MISC     0x10
+#define QVISION_GR10_BANKS  0x08
+#define QVISION_GR_MODE     0x40
+#define QVISION_GR40_PACKED 0x01
+#define QVISION_GR_BANK0    0x45    /* A0000h */
+#define QVISION_GR_BANK1    0x46    /* A8000h */
+
+#define QVISION_BANK_CTRL       0x23C7
+#define QVISION_BANK_CTRL_16K   0x10
+#define QVISION_BANK_SIZE       0x8000
+#define QVISION_NUM_BANKS       2
+
 #define QVISION_IS0_SENSE   0x10
 /* 6-bit DAC level the sense comparator trips at on a terminated output */
 #define QVISION_SENSE_LEVEL 0x20
@@ -36,10 +51,66 @@ struct CompaqQVisionState {
 
     VGACommonState vga;
     MemoryRegion io;
+    MemoryRegion bank_ctrl_io;
+    MemoryRegion window;
+    MemoryRegion bank[QVISION_NUM_BANKS];
+    void (*vga_get_resolution)(VGACommonState *vga, int *width, int *height);
+    uint8_t bank_ctrl;
     uint8_t gr_index;
     uint8_t gr_ext[256];
     bool blank;         /* QuickBlank, from the keyboard controller */
 };
+
+/*
+ * Packed 256 colour modes (2Eh and up): two 32 KB windows into the video
+ * memory. The bank registers count 4 KB, or 16 KB with 23C7h bit 4.
+ */
+static bool qvision_packed(CompaqQVisionState *s)
+{
+    return (s->gr_ext[QVISION_GR_MODE] & QVISION_GR40_PACKED) &&
+           (s->vga.sr[VGA_SEQ_MEMORY_MODE] & VGA_SR04_CHN_4M);
+}
+
+static void qvision_update_banks(CompaqQVisionState *s)
+{
+    static const uint8_t reg[QVISION_NUM_BANKS] = {
+        QVISION_GR_BANK0, QVISION_GR_BANK1
+    };
+    unsigned shift = s->bank_ctrl & QVISION_BANK_CTRL_16K ? 14 : 12;
+    int i;
+
+    memory_region_transaction_begin();
+    for (i = 0; i < QVISION_NUM_BANKS; i++) {
+        hwaddr offset = ((hwaddr)s->gr_ext[reg[i]] << shift) &
+                        (s->vga.vram_size - 1);
+
+        offset = MIN(offset, s->vga.vram_size - QVISION_BANK_SIZE);
+        memory_region_set_alias_offset(&s->bank[i], offset);
+    }
+    memory_region_set_enabled(&s->window, qvision_packed(s) &&
+                              (s->gr_ext[QVISION_GR_MISC] &
+                               QVISION_GR10_BANKS));
+    memory_region_transaction_commit();
+}
+
+static int qvision_get_bpp(VGACommonState *vga)
+{
+    CompaqQVisionState *s = container_of(vga, CompaqQVisionState, vga);
+
+    return qvision_packed(s) ? 8 : 0;
+}
+
+/* Mode 2Eh sends each pixel for two dot clocks, like mode 13h. */
+static void qvision_get_resolution(VGACommonState *vga, int *width,
+                                   int *height)
+{
+    CompaqQVisionState *s = container_of(vga, CompaqQVisionState, vga);
+
+    s->vga_get_resolution(vga, width, height);
+    if (qvision_packed(s) && (vga->ar[VGA_ATC_MODE] & QVISION_AR10_8BIT)) {
+        *width /= 2;
+    }
+}
 
 /*
  * How the blanking reaches the video output is not known; here it acts like
@@ -59,9 +130,17 @@ static uint8_t qvision_blank_begin(VGACommonState *vga)
 static bool qvision_gfx_update(void *opaque)
 {
     VGACommonState *vga = opaque;
+    CompaqQVisionState *s = container_of(vga, CompaqQVisionState, vga);
     uint8_t ar_index = qvision_blank_begin(vga);
-    bool done = vga->hw_ops->gfx_update(vga);
+    uint8_t gr_mode = vga->gr[VGA_GFX_MODE];
+    bool done;
 
+    if (qvision_packed(s)) {
+        /* the hardware does not need the 256 colour shift mode of the VGA */
+        vga->gr[VGA_GFX_MODE] |= 0x40;
+    }
+    done = vga->hw_ops->gfx_update(vga);
+    vga->gr[VGA_GFX_MODE] = gr_mode;
     vga->ar_index = ar_index;
     return done;
 }
@@ -155,12 +234,40 @@ static void qvision_io_write(void *opaque, hwaddr offset, uint64_t value,
         if (qvision_gr_is_ext(s)) {
             trace_compaq_qvision_gr_write(s->gr_index, value);
             s->gr_ext[s->gr_index] = value;
+            qvision_update_banks(s);
             return;
         }
         break;
     }
     vga_ioport_write(&s->vga, port, value);
+    if (port == VGA_SEQ_D) {
+        qvision_update_banks(s);
+    }
 }
+
+static uint64_t qvision_bank_ctrl_read(void *opaque, hwaddr offset,
+                                       unsigned size)
+{
+    CompaqQVisionState *s = opaque;
+
+    return s->bank_ctrl;
+}
+
+static void qvision_bank_ctrl_write(void *opaque, hwaddr offset,
+                                    uint64_t value, unsigned size)
+{
+    CompaqQVisionState *s = opaque;
+
+    s->bank_ctrl = value;
+    qvision_update_banks(s);
+}
+
+static const MemoryRegionOps qvision_bank_ctrl_ops = {
+    .read = qvision_bank_ctrl_read,
+    .write = qvision_bank_ctrl_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 1 },
+};
 
 static const MemoryRegionOps qvision_io_ops = {
     .read = qvision_io_read,
@@ -177,6 +284,8 @@ static void qvision_reset(DeviceState *dev)
     vga_common_reset(&s->vga);
     s->gr_index = 0;
     memset(s->gr_ext, 0, sizeof(s->gr_ext));
+    s->bank_ctrl = 0;
+    qvision_update_banks(s);
 }
 
 static void qvision_realize(DeviceState *dev, Error **errp)
@@ -186,6 +295,7 @@ static void qvision_realize(DeviceState *dev, Error **errp)
     VGACommonState *vga = &s->vga;
     const MemoryRegionPortio *vga_ports, *vbe_ports;
     MemoryRegion *vga_mem;
+    int i;
 
     if (!vga_common_init(vga, OBJECT(dev), errp)) {
         return;
@@ -202,20 +312,48 @@ static void qvision_realize(DeviceState *dev, Error **errp)
                           "compaq-qvision", QVISION_VGA_SIZE);
     isa_register_ioport(isa, &s->io, QVISION_VGA_BASE);
 
+    memory_region_init_io(&s->bank_ctrl_io, OBJECT(dev),
+                          &qvision_bank_ctrl_ops, s, "compaq-qvision-bank", 1);
+    isa_register_ioport(isa, &s->bank_ctrl_io, QVISION_BANK_CTRL);
+
+    memory_region_init(&s->window, OBJECT(dev), "compaq-qvision-window",
+                       QVISION_NUM_BANKS * QVISION_BANK_SIZE);
+    for (i = 0; i < QVISION_NUM_BANKS; i++) {
+        memory_region_init_alias(&s->bank[i], OBJECT(dev),
+                                 "compaq-qvision-window-bank", &vga->vram, 0,
+                                 QVISION_BANK_SIZE);
+        memory_region_add_subregion(&s->window, i * QVISION_BANK_SIZE,
+                                    &s->bank[i]);
+    }
+    memory_region_set_enabled(&s->window, false);
+    memory_region_add_subregion_overlap(isa_address_space(isa), 0xa0000,
+                                        &s->window, 3);
+
+    vga->get_bpp = qvision_get_bpp;
+    s->vga_get_resolution = vga->get_resolution;
+    vga->get_resolution = qvision_get_resolution;
     vga->con = qemu_graphic_console_create(dev, 0, &qvision_hw_ops, vga);
     qdev_init_gpio_in_named(dev, qvision_set_blank, "blank", 1);
 }
 
+static int qvision_post_load(void *opaque, int version_id)
+{
+    qvision_update_banks(opaque);
+    return 0;
+}
+
 static const VMStateDescription vmstate_qvision = {
     .name = TYPE_COMPAQ_QVISION,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
+    .post_load = qvision_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT(vga, CompaqQVisionState, 0, vmstate_vga_common,
                        VGACommonState),
         VMSTATE_UINT8(gr_index, CompaqQVisionState),
         VMSTATE_UINT8_ARRAY(gr_ext, CompaqQVisionState, 256),
         VMSTATE_BOOL_V(blank, CompaqQVisionState, 2),
+        VMSTATE_UINT8_V(bank_ctrl, CompaqQVisionState, 3),
         VMSTATE_END_OF_LIST()
     }
 };
